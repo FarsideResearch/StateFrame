@@ -120,7 +120,7 @@ def test_empty_shell_receipt_with_success_settles_as_noop():
     assert evidence.effect_outcome(state, data) == "not_applied"
 
 
-def _produced_edit_outcome(*, result):
+def _produced_edit_outcome(*, result, tool="str_replace"):
     """Exercise Bolt's receipt producer and the step ledger's close result."""
     run_id = "run-1"
     binding = {"product_files": {"pkg/value.py": "sha256:original"}, "harness_files": {}}
@@ -138,7 +138,7 @@ def _produced_edit_outcome(*, result):
                "continuation_dispatch_ref": "dispatch-1"}
     ledger = StepLedger()
     arguments = {"path": "pkg/value.py", "old_str": "VALUE = 1", "new_str": "VALUE = 2"}
-    ledger.start("str_replace", arguments, 2, binding)
+    ledger.start(tool, arguments, 2, binding)
     ledger.pending.update(lineage)
     continuation = SimpleNamespace(dispatch={"accepted": True, "step": 2,
                                              "request_id": "request-1"},
@@ -166,7 +166,7 @@ def _produced_edit_outcome(*, result):
     for event in events:
         evidence.observe(event)
     effect = Effect("effect-1", "root", "action-hash", binding_versions(binding), False,
-                    tool="str_replace", arguments_hash=digest(arguments),
+                    tool=tool, arguments_hash=digest(arguments),
                     dispatch_ref="dispatch-1", step=2, request_id="request-1",
                     intent_sequence=1)
     state = ContinuationState(effects={effect.effect_id: effect})
@@ -174,8 +174,11 @@ def _produced_edit_outcome(*, result):
                              "current_binding": binding}, events
 
 
-def test_hook_rewritten_edit_with_no_net_change_is_settled():
-    evidence, state, data, events = _produced_edit_outcome(result="APPLIED")
+@pytest.mark.parametrize("tool", ("edit", "str_replace", "write", "replace_module", "replace", "insert_before",
+                                  "edit_source", "rewrite_source", "file_create", "file_move", "file_delete"))
+def test_applied_edit_with_no_change_in_the_view_is_settled(tool):
+    """A hook restored the bytes, or the file is in a folder the view leaves out, such as build."""
+    evidence, state, data, events = _produced_edit_outcome(result="APPLIED", tool=tool)
     receipt = next(event["receipt"] for event in events if event["kind"] == "action_receipt")
     assert receipt["kind"] == "edit"
     assert evidence.effect_outcome(state, data) == "not_applied"

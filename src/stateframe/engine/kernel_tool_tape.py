@@ -20,12 +20,19 @@ class ToolReplayRefused(BaseException):
 
 _active_tape: ToolTape | None = None
 _replay_active = False
+# The last recorded reply was served and no later request had been sent: the run stopped inside its calls.
+_in_last_reply = False
 
 
 def configure_replay(run_dir: Path, *, active: bool) -> None:
-    global _active_tape, _replay_active
+    global _active_tape, _replay_active, _in_last_reply
     _active_tape = ToolTape(run_dir)
-    _replay_active = active
+    _replay_active, _in_last_reply = active, False
+
+
+def enter_last_reply() -> None:
+    global _in_last_reply
+    _in_last_reply = True
 
 
 def replay_mode_active() -> bool:
@@ -167,6 +174,17 @@ class ToolTape:
 
     def lookup(self, call_id) -> TapeRecord | None:
         return self._records.get(call_id)
+
+    def lookup_for_replay(self, call_id) -> TapeRecord | None:
+        """The record to replay. A call that the stopped run never started ends the replay and runs live.
+
+        An intent is durable before its call starts, so inside the last recorded reply a missing
+        record means "not started". Anywhere else, or beside an unfinished call, it stays a refusal.
+        """
+        record = self._records.get(call_id)
+        if record is None and _in_last_reply and not self.pending():
+            end_replay()
+        return record
 
     def pending(self) -> tuple[TapeRecord, ...]:
         return tuple(record for record in self._records.values() if not record.completed)

@@ -850,9 +850,9 @@ def run_gc(roots: list[str | os.PathLike[str]] | None = None, *, apply: bool = F
     true; only seeds unused for ``older_than_days`` and unreferenced by the scanned runs qualify.
     """
     if older_than_days < 0:
-        raise ValueError("--older-than must be zero or more days")
+        raise ValueError("the number of days must be zero or more: --older-than")
     if keep_last < 0:
-        raise ValueError("--keep-last must be zero or more")
+        raise ValueError("the number of runs to keep must be zero or more: --keep-last")
     state_home = safe_expanduser(home) if home is not None else stateframe_home()
     selected_roots = [safe_expanduser(Path(root)).resolve() for root in roots] if roots else [default_runs_home()]
     run_roots: dict[Path, Path] = {}

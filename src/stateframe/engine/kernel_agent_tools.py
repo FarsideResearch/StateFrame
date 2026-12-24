@@ -691,8 +691,8 @@ class AgentTools:
             capability_digest=hashlib.sha256(encoded.encode()).hexdigest(),
             definition_digest=definition, env_identity=identity, pre_manifest_digest=before)
         tape = tape_for_run()
+        record = tape.lookup_for_replay(call_id) if replay_mode_active() else None
         if replay_mode_active():
-            record = tape.lookup(call_id)
             reason = replay_decision(record, replay_external_allowed=False).refuse_reason
             if not reason:
                 reason = verify_intent(record, **intent)

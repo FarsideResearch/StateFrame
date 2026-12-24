@@ -64,7 +64,7 @@ class FileOperationReplay:
         self.root, self.call_id = root, call_id
         self.identity = environment_identity
         self.tape = tape_for_run()
-        self.record = self.tape.lookup(call_id) if replay_mode_active() else None
+        self.record = self.tape.lookup_for_replay(call_id) if replay_mode_active() else None
         intent = dict(
             tool=name,
             args=arguments,

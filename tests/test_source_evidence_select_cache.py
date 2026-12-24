@@ -33,7 +33,6 @@ def _read_pair(path: str, content: str, call_id: str):
 
 
 def _make_store(monkeypatch, page_rows):
-    monkeypatch.setenv("STATEFRAME_EVIDENCE_DELIVERY", "off")
     events = []
     store = SourceEvidenceStore(lambda name, **fields: events.append((name, fields)))
     current = {}

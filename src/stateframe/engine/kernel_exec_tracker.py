@@ -60,8 +60,27 @@ def _boot_id() -> str | None:
     return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
 
 
+# A finished check's killed processes can need many seconds to go away on a busy machine. The wait ends as
+# soon as none is left; a stop by the user or a deadline does not use it.
+FINISHED_CLEANUP_SECONDS = 60.0
+
+
 class ContainmentUnverified(RuntimeError):
     """The supervisor cannot prove that every launched process was contained."""
+
+    check_exit_code: int | None = None  # set when the check itself had already ended
+
+
+def name_processes(pids) -> str:
+    """Name processes for the user, such as ``node (pid 71)``."""
+    shown = []
+    for pid in sorted(pids):
+        try:
+            name = " ".join(Path(f"/proc/{pid}/comm").read_text(errors="replace").split())
+        except OSError:
+            name = ""
+        shown.append(f"{name or 'process'} (pid {pid})")
+    return ", ".join(shown[:5]) + (f" and {len(shown) - 5} more" if len(shown) > 5 else "")
 
 
 class ProcessIdentityUnavailable(ContainmentUnverified):
@@ -1115,7 +1134,11 @@ def kill_launch_unit(process, family: Descendants | None = None,
         except ProcessLookupError:
             pass
     until = time.monotonic() + deadline_seconds
+    pause = 0.0
     while True:
+        if getattr(process, "returncode", None) is not None:
+            time.sleep(pause)  # the wait below returns at once for a process that is already reaped
+            pause = min(0.5, pause * 1.5 or .02)
         try:
             process.wait(timeout=.02)
         except subprocess.TimeoutExpired:

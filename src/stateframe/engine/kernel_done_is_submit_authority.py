@@ -734,7 +734,9 @@ def seal_submission(runtime: object, *, source: str, artifact_digest_value: obje
                              or not gate.checked(runtime, checked_sources)):
         runtime._done_submit_pending = None
         raise DoneCaptureError("missing exact-candidate visible cases receipt")
-    normalized_labels = _safe_labels(labels or {})
+    undelivered = sorted(getattr(gate, "undelivered", ()))
+    normalized_labels = _safe_labels({**(labels or {}), **(
+        {"undelivered_test_inputs": undelivered[:20]} if undelivered else {})})
     labels_json = json.dumps(normalized_labels, sort_keys=True, ensure_ascii=False,
                              separators=(",", ":"))
     normalized_file_digests = (_safe_file_digests(file_digests)

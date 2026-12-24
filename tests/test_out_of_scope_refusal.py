@@ -100,5 +100,6 @@ def test_host_detects_changed_existing_file_it_would_drop(tmp_path):
                                   "candidate_captured": True,
                                   "candidate_error": "sealed candidate changed existing files outside edit scope",
                                   "candidate_paths_dropped": ["rates.py"]})
-    assert projected["runtime_outcome"] == "engine_error"
+    # The engine did its work: this is a refused delivery, not an engine error.
+    assert projected["runtime_outcome"] == "delivery_refused"
     assert projected["artifact"] == "partial"

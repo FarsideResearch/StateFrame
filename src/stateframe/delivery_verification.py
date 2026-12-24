@@ -223,6 +223,9 @@ def incomplete_apply_refusal(
         and child_exit == 0
         and (
             (runtime == "budget_stop" and status in outcomes.BUDGET_STOPS)
+            # An action without a settled outcome ended the run. Only the engine's next step is
+            # blocked: the checks below still bind the exact bytes to a green capture.
+            or (runtime == "continuation_blocked" and status == "CONTINUATION_BLOCKED")
             or (
                 runtime == "incomplete"
                 and status in {"RUN_INCOMPLETE", "STOPPED_INCOMPLETE"}
@@ -291,6 +294,27 @@ def incomplete_apply_refusal(
     ):
         return "original test evidence is contested, regressed, or incomplete"
     return None
+
+
+def unapplied_reason(
+    summary: Mapping[str, object], *, changed: bool, applies_unfinished: bool
+) -> str:
+    """Say why a write-enabled run that did not succeed left the repository as it was."""
+    if summary.get("candidate_error"):
+        return f"the changed files could not be used: {summary['candidate_error']}"
+    if not changed:
+        return "nothing to apply: no files were changed"
+    if not applies_unfinished:
+        return (
+            "this run does not apply unfinished work "
+            "(--on-incomplete review, or a resume of a run without that permission)"
+        )
+    runtime = summary.get("runtime_outcome")
+    if runtime in ("budget_stop", "incomplete", "continuation_blocked"):
+        return "the checked files of this run could not be established"
+    if runtime == "stalled":
+        return "a stalled run applies unfinished work only after a confirmed no-progress stop"
+    return f"a run that ends {runtime} does not apply unfinished work"
 
 
 def matches_retained_delivery(

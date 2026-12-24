@@ -300,7 +300,11 @@ _HISTORICAL_PROFILE_FOLLOWON_DELTA = {
     },
 }
 # .41 receipt and checkpoint speed changes preserve the immediate parent's startup census.
-_CURRENT_STARTUP_DELTA = {}
+# 0.12.54 adds the check for files a test run writes and the runner for async checks.
+_CURRENT_STARTUP_DELTA = {
+    "CLI": {"added": ["stateframe.check_writes"], "missing": []},
+    "engine": {"added": ["kernel_coroutine_checks"], "missing": []},
+}
 _STARTUP_TASK = "Inspect sample.py."
 
 
@@ -421,12 +425,12 @@ def test_disabled_cli_startup_module_set_with_release_profile(
     frozen09 = pinned_tree(_STARTUP_09_RELEASE, tmp_path_factory)
     frozen10 = pinned_tree(_STARTUP_10_RELEASE, tmp_path_factory)
     adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
-    # The current tree no longer calls a passing result for the current files stale.
-    truthful = without_stale_notice(adjacent, tmp_path / "adjacent-truthful-tree")
+    # Since 0.12.53 no release calls a passing result for the current files stale.
+    truthful = without_stale_notice(frozen10, tmp_path / "frozen-10-truthful-tree")
     inventories = {}
     wires = {}
     for name, tree in (("release", release_tree), ("frozen-09", frozen09), ("frozen-10", frozen10),
-                       ("adjacent", adjacent), ("truthful", truthful), ("current", ROOT)):
+                       ("truthful", truthful), ("adjacent", adjacent), ("current", ROOT)):
         inventories[name], wires[name] = _startup_inventory(
             tree, name, mode, None, release_tree, scripted_startup, startup_script, tmp_path,
         )
@@ -438,9 +442,9 @@ def test_disabled_cli_startup_module_set_with_release_profile(
     assert projected != wires["release"]
     _assert_wire_equal(projected, wires["frozen-09"], step="release profile signed .8/frozen .9 startup")
     _assert_wire_equal(wires["frozen-09"], wires["frozen-10"], step="release profile frozen .9/frozen .10 startup")
-    _assert_wire_equal(wires["frozen-10"], wires["adjacent"], step="release profile frozen .10/signed adjacent startup")
-    assert notices_left_out(truthful) and wires["truthful"] != wires["adjacent"]
-    _assert_wire_equal(wires["truthful"], wires["current"], step="release profile signed adjacent/current startup")
+    assert notices_left_out(truthful) and wires["truthful"] != wires["frozen-10"]
+    _assert_wire_equal(wires["truthful"], wires["adjacent"], step="release profile frozen .10/signed adjacent startup")
+    _assert_wire_equal(wires["adjacent"], wires["current"], step="release profile signed adjacent/current startup")
 
 
 def test_release_profile_notice_projection_keeps_receipt_and_tail_bytes():

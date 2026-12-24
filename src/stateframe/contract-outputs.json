@@ -460,6 +460,13 @@
           "optional": false
         },
         {
+          "name": "check_written_files",
+          "type": "array<string>",
+          "since": "0.12.54",
+          "stable": true,
+          "optional": true
+        },
+        {
           "name": "no_change",
           "type": "boolean|null",
           "since": "unknown",

@@ -60,7 +60,7 @@ def _parts(content: str, name: str, run_dir: Path | None = None,
     # Preserve only status lines, never infer authority from process text.
     lines = content.splitlines(keepends=True)
     header_lines = 2 if name == "shell" and content.startswith("$ ") else 1
-    if content.startswith("REFUSED TIMEOUT:"):
+    if content.startswith(("REFUSED TIMEOUT:", "NOT KEPT:")):
         header_lines = 3 if name == "shell" else 2
     elif content.startswith("REFUSED "):
         return content, b"", "", None

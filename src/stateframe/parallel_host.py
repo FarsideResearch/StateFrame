@@ -25,7 +25,7 @@ import time
 import weakref
 
 from .engine.kernel_parallel_records import (CheckReceipt, HostAnswer, HostRequest, ParallelRecordError, Proposal,
-                                              ProposalEntry, UnitSpec, canonical_json)
+                                              ProposalEntry, UnitSpec, canonical_json, names_in_order)
 from .engine.kernel_parallel_txn import TxnStoreError
 from .engine.kernel_exec_tracker import (ContainmentUnverified, ProcessTable, _boot_id,
                                          live_group_rows, load_tolerant_seconds)
@@ -467,8 +467,8 @@ def _workspace_paths(root: Path) -> list[str]:
     if root.is_symlink() or not root.is_dir():
         raise ParallelHostError("subframe workspace is missing or unsafe")
     try:
-        return sorted(path.relative_to(root).as_posix() for path in root.rglob("*")
-                      if path.is_symlink() or not path.is_dir())
+        return names_in_order(path.relative_to(root).as_posix() for path in root.rglob("*")
+                              if path.is_symlink() or not path.is_dir())
     except OSError as error:
         raise ParallelHostError(f"cannot list subframe workspace: {error}") from error
 
@@ -3512,7 +3512,7 @@ def _verified_leader(run_dir: Path, pid: int, pgid: int, birth: str, child: Path
 def _manual_orphan_error(pgid: int, pids: list[int]) -> ParallelHostError:
     return ParallelHostError(
         f"old subframe group {pgid} has orphaned members {sorted(pids)}; inspect them and, if they belong "
-        f"to this run, stop them manually with: kill -TERM {' '.join(str(pid) for pid in sorted(pids))}; "
+        f"to this run, stop them manually with: kill {' '.join(str(pid) for pid in sorted(pids))}; "
         "then retry resume")
 
 

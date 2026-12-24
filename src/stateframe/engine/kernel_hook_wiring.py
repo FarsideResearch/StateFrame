@@ -888,7 +888,10 @@ class HookWiring:
                 f"{writer.hook} changed {', '.join(effect.path for effect in writer.authorized)}",
                 tuple(writer.reconciliation.applied),
             )
-            publish_effects(receipt, runtime, bolt, created, name=f"hook:{writer.hook}")
+            # A formatter that changed nothing has no effect to publish. Its empty receipt would be
+            # taken as the result of the edit it followed, and the run would stop.
+            if receipt.applied:
+                publish_effects(receipt, runtime, bolt, created, name=f"hook:{writer.hook}")
             parts = []
             if writer.authorized:
                 parts.append(

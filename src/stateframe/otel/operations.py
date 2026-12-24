@@ -7,7 +7,7 @@ import math
 RUNTIMES = frozenset({
     "completed", "hook_blocked", "continuation_blocked", "suspended", "blocked", "cancelled", "budget_stop",
     "recovery_required", "hook_containment", "engine_error", "context_too_small", "incomplete", "stalled",
-    "missing_result", "startup_error", "mutation_containment", "unknown", "interrupted", "wrong_test", "partial",
+    "missing_result", "startup_error", "delivery_refused", "mutation_containment", "unknown", "interrupted", "wrong_test", "partial",
 })
 CHECKS = frozenset({"pass", "fail", "not_run", "incomplete", "no_progress", "unverified", "unknown"})
 ARTIFACTS = frozenset({"saved", "partial", "none", "unknown"})
@@ -72,6 +72,8 @@ def outcome_for(runtime: str, check: str, delivery: str, result: str | None) -> 
         "engine_error", "hook_containment", "mutation_containment", "recovery_required",
     }:
         return "error"
+    if runtime == "delivery_refused":
+        return "refused"
     if runtime in {"suspended", "blocked", "hook_blocked", "continuation_blocked"}:
         return "blocked"
     if runtime == "cancelled":
@@ -219,7 +221,7 @@ def _is_error(runtime: str, check: str, delivery: str, result: str | None,
               terminal: dict[str, object]) -> bool:
     if result in ERROR_RESULTS or (result is not None and result.startswith("ERR:")):
         return True
-    if runtime in {"engine_error", "hook_containment", "mutation_containment", "recovery_required"}:
+    if runtime in {"engine_error", "delivery_refused", "hook_containment", "mutation_containment", "recovery_required"}:
         return True
     if check == "fail" or delivery in {"refused", "apply_failed"}:
         return True

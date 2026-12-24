@@ -166,21 +166,29 @@ def test_edit_source_on_product_file_without_hook_wiring_still_applies(tmp_path)
     assert out.status == "APPLIED", out.observation()
 
 
-def test_unprotected_product_edit_still_refuses_a_stale_read(tmp_path, monkeypatch):
+def test_rewrite_refuses_a_stale_read_and_an_exact_edit_of_the_delivered_source_applies(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_COLLAB_DRIFT", "off")
     root = _repo(tmp_path)
     product = root / PRODUCT_REL
     latest = PRODUCT_TEXT.replace("return 1", "return 2")
     product.write_text(latest)
-    state = _state(SpanKind.SPAN, PRODUCT_REL, latest)
-    handle = state.handle_map.records[0].handle
-    out = execute_edit_source(
-        root,
-        {"edits": [{"handle": handle, "old_text": "return 2", "new_text": "return 10"}]},
+    known = {PRODUCT_REL: revision_of(PRODUCT_TEXT.encode())}
+    state = _state(SpanKind.REWRITE, PRODUCT_REL, latest)
+    out = execute_rewrite_source(
+        root, {"handle": state.handle_map.records[0].handle,
+               "new_text": PRODUCT_TEXT.replace("return 1", "return 10")},
         state=state, read_bytes=_read,
-        not_editable=_not_editable(root, None, known_revisions={PRODUCT_REL: revision_of(PRODUCT_TEXT.encode())}),
-    )
+        not_editable=_not_editable(root, None, operation="rewrite_source", known_revisions=known))
     assert out.status == "REJECTED", out.observation()
     assert "changed since your last read" in out.observation()
     assert out.changed_paths == ()
     assert product.read_text() == latest
+
+    state = _state(SpanKind.SPAN, PRODUCT_REL, latest)
+    out = execute_edit_source(
+        root, {"edits": [{"handle": state.handle_map.records[0].handle,
+                          "old_text": "return 2", "new_text": "return 10"}]},
+        state=state, read_bytes=_read,
+        not_editable=_not_editable(root, None, known_revisions=known))
+    assert out.status == "APPLIED", out.observation()
+    assert product.read_text() == latest.replace("return 2", "return 10")

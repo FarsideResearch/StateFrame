@@ -394,7 +394,7 @@ def install(path: Path, *, force: bool = False) -> Skill:
     if destination.is_symlink():
         raise SkillError(f"{destination}: linked installation destination is not allowed")
     if destination.exists() and not force:
-        raise SkillError(f"skill {skill.name} is already installed; use --force to replace it")
+        raise SkillError(f"skill {skill.name} is already installed; to replace it, use --force")
     temporary = Path(tempfile.mkdtemp(prefix=".skill-install-", dir=home))
     try:
         def copy_file(source: str, target: str) -> str:

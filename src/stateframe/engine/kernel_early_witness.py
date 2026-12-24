@@ -26,9 +26,11 @@ if __package__:
         _witness_pytest_command,
         _witness_test_environment,
         _witness_test_python,
+        ran_as_coroutine,
         witness_paths,
     )
     from .kernel_check_receipts import current_wire_revision
+    from .kernel_coroutine_checks import COROUTINE_NOTE
     from .kernel_wire_identity import public_wire_text
     from .kernel_wire_truth_facts import _current_public_check
 else:
@@ -44,9 +46,11 @@ else:
         _witness_pytest_command,
         _witness_test_environment,
         _witness_test_python,
+        ran_as_coroutine,
         witness_paths,
     )
     from kernel_check_receipts import current_wire_revision
+    from kernel_coroutine_checks import COROUTINE_NOTE
     from kernel_wire_identity import public_wire_text
     from kernel_wire_truth_facts import _current_public_check
 
@@ -148,7 +152,8 @@ def _failure_report(root: Path, witness: Path, junit: Path, execution: object,
         if _product_frame(detail, root, product_paths):
             summary = issue.get("message", "").splitlines()
             if summary:
-                return name, summary[0][:500]
+                note = f" {COROUTINE_NOTE}" if ran_as_coroutine(case) else ""
+                return name, summary[0][:500] + note
     return None
 
 

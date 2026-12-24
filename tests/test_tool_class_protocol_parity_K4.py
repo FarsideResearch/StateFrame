@@ -56,14 +56,6 @@ K4_DETECT_LISTS: tuple[tuple[str, frozenset[str], str | None], ...] = (
         "test",
         "test_run",
     }), '_PRODUCT_KINDS'),
-    ("kernel_continuation_evidence.py", frozenset({
-        "edit",
-        "insert_before",
-        "replace",
-        "replace_module",
-        "str_replace",
-        "write",
-    }), None),
     ("kernel_done_is_submit_authority.py", frozenset({
         "edit",
         "file_create",

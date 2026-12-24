@@ -35,7 +35,7 @@ if __package__:
         AdmissionResult, CanonicalSignature, CheckReceipt, CheckRecipe, EngineBinding, ExecutionState,
         ConsumeSpec, ExportSpec, FileDelta, HostAnswer, HostRequest, ParallelLimits, ParallelMeasured,
         ParallelRequest, ParallelResult, Proposal, ProposalEntry, Refusal, RequirementClause, TxnRecord, UnitContract, UnitOutcome,
-        UnitUsage, MAX_PARALLEL_UNITS, canonical_json, format_parallel_limit,
+        UnitUsage, MAX_PARALLEL_UNITS, canonical_json, format_parallel_limit, names_in_order,
     )
     from .kernel_parallel_txn import TxnStore, TxnStoreError, manifest_digest, pre_manifest_blob
     from .kernel_tool_tape import ToolReplayRefused, tape_for_run
@@ -53,7 +53,7 @@ else:
         AdmissionResult, CanonicalSignature, CheckReceipt, CheckRecipe, EngineBinding, ExecutionState,
         ConsumeSpec, ExportSpec, FileDelta, HostAnswer, HostRequest, ParallelLimits, ParallelMeasured,
         ParallelRequest, ParallelResult, Proposal, ProposalEntry, Refusal, RequirementClause, TxnRecord, UnitContract, UnitOutcome,
-        UnitUsage, MAX_PARALLEL_UNITS, canonical_json, format_parallel_limit,
+        UnitUsage, MAX_PARALLEL_UNITS, canonical_json, format_parallel_limit, names_in_order,
     )
     from kernel_parallel_txn import TxnStore, TxnStoreError, manifest_digest, pre_manifest_blob
     from kernel_tool_tape import ToolReplayRefused, tape_for_run
@@ -1863,7 +1863,7 @@ class _StartSnapshot:
         actual_paths = list(root.rglob("*"))
         if any(path.is_symlink() or (not path.is_file() and not path.is_dir()) for path in actual_paths):
             raise ParallelError("subframe start snapshot contains an unsafe entry")
-        if expected != sorted(set(expected)) or set(expected) != {
+        if expected != names_in_order(set(expected)) or set(expected) != {
                 path.relative_to(root).as_posix() for path in actual_paths
                 if path.is_file() and path != root / "snapshot-manifest.json"}:
             raise ParallelError("subframe start snapshot file inventory differs")
@@ -1881,7 +1881,7 @@ class _StartSnapshot:
                     stat.S_IMODE(directory.stat().st_mode) != 0o555):
                 raise ParallelError(f"subframe start snapshot directory differs: {row['path']}")
             directory_names.append(row["path"])
-        if directory_names != sorted(set(directory_names)) or set(directory_names) != {
+        if directory_names != names_in_order(set(directory_names)) or set(directory_names) != {
                 path.relative_to(root).as_posix() for path in actual_paths if path.is_dir()}:
             raise ParallelError("subframe start snapshot directory inventory differs")
 
@@ -1914,9 +1914,9 @@ def _snapshot(root: Path, call_root: Path, generation: int) -> _StartSnapshot:
     if copied.manifest_digest != source.manifest_digest:
         raise ParallelError("subframe start snapshot copy changed during capture")
     rows = [json.loads(line) for line in pre_manifest_blob(temporary).splitlines()]
-    directories = [{"path": path.relative_to(temporary).as_posix(),
-                    "mode": stat.S_IMODE(path.stat().st_mode)}
-                   for path in sorted(temporary.rglob("*")) if path.is_dir()]
+    directories = [{"path": name, "mode": stat.S_IMODE((temporary / name).stat().st_mode)}
+                   for name in names_in_order(path.relative_to(temporary).as_posix()
+                                              for path in temporary.rglob("*") if path.is_dir())]
     manifest = {"schema": "stateframe-snapshot-manifest/1", "files": rows,
                 "directories": directories, "source_manifest_digest": source.manifest_digest}
     _atomic_json(temporary / "snapshot-manifest.json", manifest)

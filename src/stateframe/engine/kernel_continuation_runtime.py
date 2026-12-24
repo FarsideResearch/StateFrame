@@ -1239,6 +1239,8 @@ class LiveContinuation:
         if (getattr(runtime, "native_prefix_authority", False) and tool in EDIT_TOOLS
                 and batch is not None and batch.index > 1 and batch.selected_ref):
             prefix["native_selected_ref"] = batch.selected_ref
+            if sources := batch.sources_after_shell(path_arg, runtime.owner.root, current):
+                prefix["native_sources"] = sources
         if (not prefix and self.runtime.continuation_source_refresh and tool in EDIT_TOOLS
                 and (item.stale_dependencies or item.dependencies != binding_versions(current))):
             self.refresh_delivered_source(current)

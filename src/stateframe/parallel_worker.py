@@ -26,7 +26,7 @@ from typing import Mapping
 from .endpoint import CHAT_SUFFIX, EndpointError, normalize_base_url
 from .engine.kernel_parallel_admission import DirectorySnapshot
 from .engine.kernel_custom_tools import load_tool_files
-from .engine.kernel_parallel_records import UnitSpec
+from .engine.kernel_parallel_records import UnitSpec, names_in_order
 from .engine.kernel_parallel_unit_accounting import LOG_TRUNCATION_FILE, record_killed_inflight
 from .engine.kernel_tool_settings import ToolSettings, ToolSettingsError
 from .engine.kernel_exec_tracker import (ContainmentUnverified, Descendants, LaunchIdentity, ProcessIdentity,
@@ -279,7 +279,7 @@ def read_snapshot_manifest(root: Path, expected_digest: str, *,
                 raise WorkerPreparationError(f"subframe snapshot file differs: {name}")
         files[name] = row["mode"]
         file_digests[name] = row["sha256"]
-    if list(files) != sorted(files):
+    if list(files) != names_in_order(files):
         raise WorkerPreparationError("subframe snapshot file inventory is not sorted")
     source_digest = hashlib.sha256(b"".join(_canonical_json(row) + b"\n" for row in value["files"])).hexdigest()
     if source_digest != value["source_manifest_digest"]:
@@ -300,7 +300,7 @@ def read_snapshot_manifest(root: Path, expected_digest: str, *,
             if path.is_symlink() or not path.is_dir() or stat.S_IMODE(path.stat().st_mode) != 0o555:
                 raise WorkerPreparationError(f"subframe snapshot directory differs: {name}")
         directories[name] = row["mode"]
-    if list(directories) != sorted(directories):
+    if list(directories) != names_in_order(directories):
         raise WorkerPreparationError("subframe snapshot directory inventory is not sorted")
     if verify_inventory:
         actual = list(root.rglob("*"))

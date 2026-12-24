@@ -316,24 +316,26 @@ def test_edit_proposals_reject_set_on_conflict_scope_and_protected_test(tmp_path
     repo.mkdir()
     first = repo / "a.py"
     second = repo / "b.py"
-    protected = repo / "test_guard.py"
+    # A neutral name: only the protected list marks it, not the test-file naming rules.
+    protected = repo / "guard.py"
     for path in (first, second, protected):
         path.write_text("old\n")
     run = tmp_path / "run"
     run.mkdir()
     runtime = MutationRuntime(level="authored", journal=Journal(run), repo=repo,
         policy=MutationPolicy(level="authored", write_globs=("*.py",)),
-        edit_scope={"a.py", "b.py"})
+        edit_scope={"a.py", "b.py", "guard.py"}, protected_paths={"guard.py"})
     edits = [{"op": "replace", "path": name, "base_sha256": runtime.file_digest(repo / name),
               "text": "new\n"} for name in ("a.py", "b.py")]
     second.write_text("other\n")
     with pytest.raises(ValueError):
         runtime.apply_edit_proposals("conflict", edits, cleanup_ok=True)
     assert first.read_text() == "old\n"
-    with pytest.raises(ValueError):
-        runtime.apply_edit_proposals("protected", [{"op": "replace", "path": "test_guard.py",
+    with pytest.raises(ValueError, match="protected test cannot be edited"):
+        runtime.apply_edit_proposals("protected", [{"op": "replace", "path": "guard.py",
             "base_sha256": runtime.file_digest(protected), "text": "new\n"}], cleanup_ok=True)
-    with pytest.raises(ValueError):
+    assert protected.read_text() == "old\n"
+    with pytest.raises(ValueError, match="exceeds --edit scope"):
         runtime.apply_edit_proposals("scope", [{"op": "create", "path": "new.py",
             "base_sha256": None, "text": "new\n"}], cleanup_ok=True)
 

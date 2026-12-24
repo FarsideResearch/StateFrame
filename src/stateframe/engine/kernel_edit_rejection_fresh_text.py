@@ -18,9 +18,14 @@ def enabled() -> bool:
 
 def annotate_rejection(observation: str, *, root: str | Path,
                        path: str | Path, old_text: str) -> str:
-    """Attach exact bounded bytes from the current revision to a no-match result."""
+    """Attach exact bounded bytes from the current revision to a no-match result.
+
+    An ambiguous match gets them only when the file changed since the model read it: the model
+    cannot see which of the places is new.
+    """
     if (not enabled() or not isinstance(observation, str)
-            or "old_str not found" not in observation
+            or ("old_str not found" not in observation
+                and "changed since your last read; old_str matches " not in observation)
             or not isinstance(old_text, str) or not old_text
             or _MARKER in observation):
         return observation
@@ -71,6 +76,14 @@ def annotate_rejection(observation: str, *, root: str | Path,
         target_label = "none"
     if basis == "module_head_fallback":
         context_label = "No close line match found; showing bounded file-head context."
+    elif basis == "exact_duplicate_occurrences":
+        starts = [str(item["line_range"][0]) for item in spans if isinstance(item, dict)
+                  and isinstance(item.get("line_range"), list)]
+        more = " and more" if suggestion.get("match_count", 0) > len(starts) else ""
+        context_label = (
+            f"old_str starts on these lines: {', '.join(starts)}{more}. The first place with enough "
+            "surrounding lines to be unique follows; use the lines around the place you mean."
+        )
     elif basis == "closest_line_similarity_context":
         context_label = (
             "Closest generic line-level match by similarity; retry only with an exact current anchor."

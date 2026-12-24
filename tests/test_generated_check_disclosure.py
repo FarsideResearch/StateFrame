@@ -11,6 +11,7 @@ from stateframe import cli, generated_checks
 
 FINAL = "sha256:" + "a" * 64
 OLDER = "sha256:" + "b" * 64
+OLDEST = "sha256:" + "c" * 64
 ENVIRONMENT = {"STATEFRAME_SPEC_WITNESSES": "on"}
 
 
@@ -56,6 +57,55 @@ def test_a_failure_from_an_older_revision_is_not_current(tmp_path):
     journal(tmp_path, [authored("O1"), executed("O1", "product_red", OLDER, "old failure")])
     row, = collect(tmp_path)["checks"]
     assert row["state"] == "not run" and row["failure"] == ""
+
+
+TIMEOUT = "TimeoutError: pytest node exceeded its time limit"
+SINCE = "failed on an earlier version of the code and has not run since"
+
+
+def test_a_check_that_failed_before_and_could_not_run_on_the_delivered_files_says_so(tmp_path, capsys):
+    journal(tmp_path, [authored("O1"), authored("O2"), executed("O1", "product_red", OLDER, "assert 1 == 2"),
+                       executed("O1", "setup_error", observation=TIMEOUT),
+                       executed("O2", "setup_error", observation=TIMEOUT)])
+    report = collect(tmp_path)
+    assert report["checks"][0] == {"check_id": "O1", "requirement": "Requirement of O1.", "state": "could not run",
+                                   "failure": TIMEOUT, "failed_earlier": True}
+    assert "failed_earlier" not in report["checks"][1]
+    text = printed(capsys, summary(tmp_path, generated_checks=report))
+    assert text.count("failed on an earlier version") == 1
+    assert (f"  O1  [could not run]  Requirement of O1.\n      {TIMEOUT}\n"
+            "      failed on an earlier version of the code and could not run since\n  O2  [could not run]") in text
+
+
+def test_a_check_that_failed_before_and_was_not_run_again_says_so(tmp_path):
+    journal(tmp_path, [authored("O1"), executed("O1", "product_red", OLDER, "old failure")])
+    report = collect(tmp_path)
+    assert generated_checks.terminal_lines(report)[-2:] == ["  O1  [not run]  Requirement of O1.", f"      {SINCE}"]
+
+
+@pytest.mark.parametrize(("rows", "expected"), [
+    ([executed("O1", "product_red", OLDER), executed("O1", "setup_error", OLDEST)], True),
+    ([executed("O1", "product_red", OLDEST), executed("O1", "pass", OLDER)], False),
+    ([executed("O1", "pass", OLDEST), executed("O1", "product_red", OLDER)], True),
+    # Another test of the same check passing does not settle the one that failed.
+    ([executed("O1", "product_red", OLDER, node="a"), executed("O1", "pass", node="b"),
+      executed("O1", "setup_error", node="a")], True),
+    # A pass on the delivered files settles it, even when other files were tried afterwards.
+    ([executed("O1", "pass", node="a"), executed("O1", "setup_error", node="b"),
+      executed("O1", "product_red", OLDER, node="a")], False),
+    # An earlier text of the check says nothing about this one.
+    ([executed("O1", "product_red", OLDER), {**authored("O1"), "sha256": "new"}], False),
+])
+def test_only_the_latest_real_result_of_a_check_counts_as_an_earlier_failure(tmp_path, rows, expected):
+    journal(tmp_path, [authored("O1"), *rows])
+    row, = collect(tmp_path)["checks"]
+    assert row.get("failed_earlier", False) is expected
+
+
+def test_a_check_that_fails_on_the_delivered_files_is_only_called_failing(tmp_path):
+    journal(tmp_path, [authored("O1"), executed("O1", "product_red", OLDER), executed("O1", "product_red")])
+    row, = collect(tmp_path)["checks"]
+    assert row["state"] == "failing" and "failed_earlier" not in row
 
 
 def test_the_delivered_revision_wins_over_a_later_result_on_other_files(tmp_path):

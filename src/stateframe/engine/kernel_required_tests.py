@@ -1157,6 +1157,26 @@ def _ignored_input(path):
     return Path(path).name in {".git", "__pycache__", ".pytest_cache", ".test-tmp", ".venv", "venv"}
 
 
+def _undelivered_inputs(accesses, nodes):
+    """Files a case read but did not write that will not be delivered, such as a helper put into ``build``.
+
+    Only files in build folders are named: the project's own setup brings installed packages back, and the
+    name of a private file is not for the model.
+    """
+    from kernel_secret_paths import is_secret_rel
+
+    def in_build_folder(path):
+        folders = Path(path).parts[:-1]
+        return (not {"build", "dist"}.isdisjoint(folders) and not is_secret_rel(path)
+                and not any(part.startswith(".") or part in {"node_modules", "site-packages", "env", "venv"}
+                            for part in folders))
+
+    rows = [accesses.get(name) or {} for name in ("__collection__", *nodes)]
+    written = {path for row in rows for path in row.get("write", ())}
+    return {path for row in rows for path in row.get("read", ())
+            if path not in written and in_build_folder(path)}
+
+
 def _visible_manifest(root):
     from kernel_effects import EffectError, scan
 
@@ -1530,9 +1550,12 @@ class VisibleCases:
 
     def __init__(self, root, nodes, inputs, api, designated, pin_error="", fixtures=None,
                  pytest_args=(), selection_args=None, case_inputs=None, product_paths=()):
+        from stateframe.workcopy import frame_source_path_allowed
+
         self.root = root
         self.nodes = nodes
-        self.inputs = inputs
+        # What the working copy leaves out is no input of the submission: no candidate can hold or restore it.
+        self.inputs = {path: digest for path, digest in inputs.items() if frame_source_path_allowed(path)}
         self.api = api
         self.designated = designated
         self.pin_error = pin_error
@@ -1545,6 +1568,8 @@ class VisibleCases:
         self.pinned_paths.update(path for paths in self.fixtures.values() for path in paths)
         self.pinned_paths.update(path for paths in self.case_inputs.values() for path in paths)
         self.receipts = {}
+        self.undelivered = set()  # files outside the change that the last evaluation read
+        self.told = set()
         self.retry_sources = None
 
     def _binding(self, runtime):
@@ -1605,6 +1630,14 @@ class VisibleCases:
             if not detail and sources is not None:
                 if not self._matches_submission(hashes, sources, self.pinned_paths | observed_inputs):
                     detail = f"unverified — {self.nodes[0]}: checked inputs differ from the submitted candidate"
+            news = self.undelivered - self.told
+            if not detail and news:
+                # Said once. The next done passes, and the user's result names the files again.
+                self.told |= news
+                shown = ", ".join(sorted(news)[:5]) + (f" and {len(news) - 5} more" if len(news) > 5 else "")
+                return (f"not submitted yet: the tests read {shown}, which will not be part of the delivered change, "
+                        "because a run leaves files with that folder or file name out. If the project needs them, "
+                        "put them elsewhere. Call done again to submit as it is.")
             self.receipts[key] = detail
             journal = getattr(runtime, "journal", None)
             if journal is not None:
@@ -1729,6 +1762,7 @@ class VisibleCases:
         except (OSError, ValueError) as error:
             return f"unverified — {self.nodes[0]}: {_stable_visible_detail(error, self.root)}", set()
         observed_inputs = set()
+        self.undelivered = {path for path in _undelivered_inputs(accesses, collected) if path in hashes}
         by_node = {}
         for selector in self.nodes:
             actual = [node for node in collected if _case_matches(node, selector)]
@@ -1791,11 +1825,14 @@ class VisibleCases:
 
     def _matches_submission(self, hashes, sources, pinned_paths):
         # Compare task-start files and the sealed candidate, while ignoring only
-        # newly created scratch test modules that are outside the artifact.
+        # newly created scratch test modules that are outside the artifact, and
+        # what the working copy leaves out: no candidate can hold it.
+        from stateframe.workcopy import frame_source_path_allowed
+
         checked_paths = set(self.inputs) | set(sources)
         checked_paths.update(path for path in hashes
                              if path not in self.inputs and path not in sources
-                             and not _unsubmitted_scratch_test(path))
+                             and not _unsubmitted_scratch_test(path) and frame_source_path_allowed(path))
         checked_paths.update(pinned_paths)
         submitted = dict(self.inputs)
         for path, value in sources.items():

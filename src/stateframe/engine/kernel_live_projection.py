@@ -98,6 +98,17 @@ def _compact_live_read(item: Mapping[str, object]) -> dict[str, object]:
     return row
 
 
+def _left_out(parts: tuple[str, ...], *, folder: bool) -> bool:
+    """What the working copy leaves out is no part of the workspace view either.
+
+    Nothing there is delivered, so a check that writes ``build`` or ``node_modules`` changes neither the
+    revision a request is bound to nor the freshness of its own result. The files stay for the next check.
+    """
+    from stateframe.workcopy import _ignored, dirs_ignored
+
+    return dirs_ignored(parts) if folder else dirs_ignored(parts[:-1]) or _ignored(parts[-1], False)
+
+
 def is_harness_path(path: Path) -> bool:
     """Shared lexical role used by workspace binding and public review inputs."""
     return ("tests" in path.parts or path.name.startswith("test_")
@@ -177,7 +188,7 @@ def _path_roles(key: str, parts: tuple[str, ...]) -> tuple[bool, bool]:
     roles = _ROLE_MEMO.get(key)
     if roles is None:
         relative = PurePosixPath(*parts)
-        roles = (is_non_product(relative), is_harness_path(relative))
+        roles = (is_non_product(relative) or _left_out(parts, folder=False), is_harness_path(relative))
         if len(_ROLE_MEMO) >= _ROLE_MEMO_MAX:
             _ROLE_MEMO.clear()
         _ROLE_MEMO[key] = roles
@@ -198,15 +209,15 @@ def _policy_matches(policy: object, policy_key: object, key: str) -> bool:
 
 
 def _prunable_directory(parts: tuple[str, ...]) -> bool:
-    """True when EVERY descendant of this directory ``is_non_product``.
+    """True when EVERY descendant of this directory is outside the view.
 
     ``is_non_product`` tests path components (any hidden/non-product part, a
     root-only first part, an adjacent pair) plus the final name.  All component
     tests on ``parts`` carry over to every descendant; the neutral child name
     ``"a"`` cannot trigger the name test or start a new pair, so a True here
-    holds for the whole subtree.
+    holds for the whole subtree.  The same is true of a folder the copy leaves out.
     """
-    return is_non_product(PurePosixPath(*parts, "a"))
+    return is_non_product(PurePosixPath(*parts, "a")) or _left_out(parts, folder=True)
 
 
 def _workspace_entries(root: Path) -> list[tuple[tuple[str, ...], str, bool]]:
@@ -359,6 +370,9 @@ class WorkspaceViewStore:
         self._last_context: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
         self._entry_signatures: tuple[tuple[object, ...], ...] = ()
         self._entries_checked_ns = 0
+        # Something other than the engine changed a file while the current request was prepared.
+        self.changed_during_request = False
+        self.outside_changes: set[str] = set()
 
     @staticmethod
     def _context(command: object, run_write_set: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -511,6 +525,9 @@ class WorkspaceViewStore:
                 self.note_mutation((), {"boundary": boundary_name, "reason": "reconciliation_failed"})
                 raise
             if not unchanged:
+                # The engine marks its own writes as they happen, so this one came from outside.
+                if boundary_name == "external" and not self._dirty:
+                    self._note_outside_change(self._entry_signature(reconcile_entries))
                 self.note_mutation((), {"boundary": boundary_name, "reason": "external_change"})
         if self._view is None or self._dirty:
             checked_ns = time.time_ns()
@@ -523,6 +540,7 @@ class WorkspaceViewStore:
             # workspace. Include membership changes as well as file identities.
             after_signatures = self._entry_signature(_workspace_entries(self.root))
             if before_signatures != after_signatures:
+                self._note_outside_change(after_signatures, before_signatures)
                 raise OSError("workspace changed while building binding")
             self._view = self._new_view(binding, boundary_name)
             self._entry_signatures = after_signatures
@@ -534,6 +552,13 @@ class WorkspaceViewStore:
         self._last_boundary = boundary_name
         self._last_boundary_epoch = self.mutation_epoch
         return self._view
+
+    def _note_outside_change(self, now: tuple[tuple[object, ...], ...],
+                             before: tuple[tuple[object, ...], ...] | None = None) -> None:
+        """Remember that, and which, files something other than the engine changed."""
+        self.changed_during_request = True
+        moved = set(now) ^ set(self._entry_signatures if before is None else before)
+        self.outside_changes.update("/".join(row[0]) for row in moved)
 
     def _new_view(self, binding: dict, boundary: str, *, epoch: int | None = None) -> WorkspaceView:
         return WorkspaceView(

@@ -135,3 +135,27 @@ def test_limit_restart_allows_completed_local_and_observation_ops(tmp_path):
         archive = archive_attempt(state, tmp_path)
         assert ToolTape(archive).lookup("same-id").replay_class == replay_class
         assert state["spec"]["resume"]["archived_external_operations"] == []
+
+
+def test_only_a_call_the_stopped_run_never_started_ends_the_replay(tmp_path):
+    import kernel_tool_tape as tool_tape
+
+    fields = dict(tool="shell", args={}, replay_class="local", capability_digest="cap", definition_digest=None,
+                  env_identity="env", pre_manifest_digest="pre")
+    tape = ToolTape(tmp_path)
+    tape.intent(call_id="ran", **fields)
+    try:
+        tool_tape.configure_replay(tmp_path, active=True)
+        tool_tape.enter_last_reply()
+        assert tool_tape.tape_for_run().lookup_for_replay("next") is None
+        assert tool_tape.replay_mode_active()  # "ran" may or may not have happened
+        tape.complete(call_id="ran", exit_code=0, observation="", post_manifest_digest="post", env_identity="env")
+        tool_tape.configure_replay(tmp_path, active=True)
+        assert tool_tape.tape_for_run().lookup_for_replay("next") is None
+        assert tool_tape.replay_mode_active()  # an earlier reply: its calls must all be recorded
+        tool_tape.enter_last_reply()
+        assert tool_tape.tape_for_run().lookup_for_replay("ran").completed and tool_tape.replay_mode_active()
+        assert tool_tape.tape_for_run().lookup_for_replay("next") is None
+        assert not tool_tape.replay_mode_active()
+    finally:
+        tool_tape.configure_replay(tmp_path, active=False)

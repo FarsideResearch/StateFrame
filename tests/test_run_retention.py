@@ -30,6 +30,27 @@ def test_run_finished_for_good_requires_a_nonresumable_terminal_result(tmp_path,
     assert resume.run_finished_for_good(run) is finished
 
 
+@pytest.mark.parametrize("with_summary", [True, False])
+@pytest.mark.parametrize(("result", "cause", "finished"), [
+    ("HARNESS_CONTRACT", "workspace_changed", False),
+    ("HARNESS_CONTRACT", "something_else", True),
+    ("SUBMITTED", "workspace_changed", True),
+])
+def test_a_stop_after_an_outside_file_change_keeps_its_checkpoints(
+        tmp_path, result, cause, finished, with_summary):
+    terminal = {"result": result, "stop_cause": cause}
+    (tmp_path / "engine-result.json").write_text(json.dumps({"result": terminal}))
+    if with_summary:
+        (tmp_path / "summary.json").write_text(json.dumps({"engine_terminal": terminal}))
+    saved = tmp_path / "checkpoints/one"
+    saved.mkdir(parents=True)
+    (saved / "state").write_text("state")
+
+    assert resume.run_finished_for_good(tmp_path) is finished
+    runner.clean_finished_checkpoints(tmp_path)
+    assert saved.exists() is not finished
+
+
 def test_finished_run_env_manifest_is_written_before_env_is_removed(tmp_path):
     run = tmp_path / "run"
     site = run / "env/lib/python3.11/site-packages/demo_pkg-1.2.dist-info"
@@ -203,7 +224,7 @@ def test_checkpoint_cleanup_failure_is_reported_and_does_not_change_result(tmp_p
             return None
         raise PermissionError("injected removal failure")
 
-    monkeypatch.setattr(runner.shutil, "rmtree", fail)
+    monkeypatch.setattr(storage_gc.shutil, "rmtree", fail)
     result = runner.finish_run_storage(run)
 
     assert result["checkpoints"] is None

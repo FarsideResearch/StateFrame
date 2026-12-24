@@ -15,7 +15,7 @@ SOURCE = "def alpha():\n    return 1\n"
 
 def _setup(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_BOUND_EDIT", "on")
-    for name in ("STATEFRAME_EMPIRICAL_FIXES", "STATEFRAME_EDIT_PROTOCOL", "STATEFRAME_WORKSPACE_TRUTH"):
+    for name in ("STATEFRAME_EMPIRICAL_FIXES", "STATEFRAME_EDIT_PROTOCOL", "STATEFRAME_EXISTENCE_ORACLE"):
         monkeypatch.delenv(name, raising=False)
     root = tmp_path
     p = root / "mod.py"

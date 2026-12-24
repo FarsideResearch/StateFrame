@@ -36,6 +36,18 @@ class SourceRevisionReplanRefused(RequestPreparationContractError):
         super().__init__(code)
 
 
+def workspace_change_fields(runtime: object) -> dict[str, object]:
+    """Name an outside file change as the cause of a stop before a send.
+
+    The resumed run prepares that request again from settled files. Without such a change the same
+    engine would stop at the same point, and the field is left out.
+    """
+    store = getattr(runtime, "_workspace_view_store", None)
+    if getattr(store, "changed_during_request", False) is not True:
+        return {}
+    return {"stop_cause": "workspace_changed", "stop_files": sorted(store.outside_changes)[:20]}
+
+
 def _bytes(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 

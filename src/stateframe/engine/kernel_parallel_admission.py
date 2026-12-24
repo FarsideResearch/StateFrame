@@ -17,14 +17,14 @@ if __package__:
     from .kernel_parallel_records import (AdmissionAdjustment, AdmissionResult, ConsumeSpec,
                                           CouplingEdge, CouplingPair, Evidence,
                                           ParallelLimits, ParallelRequest,
-                                          Refusal, RequirementClause, UnitContract, canonical_json,
+                                          Refusal, RequirementClause, UnitContract, canonical_json, names_in_order,
                                           format_parallel_limit)
 else:
     from kernel_parallel_contracts import _ambiguous_modules, _module_map, _other_definitions, _resolve_symbol, project_interface
     from kernel_parallel_records import (AdmissionAdjustment, AdmissionResult, ConsumeSpec,
                                          CouplingEdge, CouplingPair, Evidence,
                                           ParallelLimits, ParallelRequest,
-                                          Refusal, RequirementClause, UnitContract, canonical_json,
+                                          Refusal, RequirementClause, UnitContract, canonical_json, names_in_order,
                                           format_parallel_limit)
 
 
@@ -76,8 +76,8 @@ class DirectorySnapshot:
         return (self.root / path).exists()
 
     def list_files(self) -> Iterable[str]:
-        return sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob('*')
-                      if path.is_symlink() or not path.is_dir())
+        return names_in_order(path.relative_to(self.root).as_posix() for path in self.root.rglob('*')
+                              if path.is_symlink() or not path.is_dir())
 
 
 _FORBIDDEN = {'.git', '.hg', '.svn', '.venv', 'venv', 'env', '__pycache__', '.pytest_cache',

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import statistics
 import sys
 import tempfile
@@ -21,7 +20,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "src/stateframe/engine"))
-os.environ["STATEFRAME_EVIDENCE_DELIVERY"] = "off"
 
 from kernel_source_evidence_store import SourceEvidenceStore  # noqa: E402
 

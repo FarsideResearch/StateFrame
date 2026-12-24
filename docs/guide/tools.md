@@ -6,6 +6,8 @@ If no repository tests exist, a declared build or type check can verify the resu
 
 The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str_replace`, `insert_before`, `authored_check`, `file_create`, `run_tests`, `read_check_receipt`, `recall` and `done`. Some runs also offer probe and whole-module operations. The following tools add command execution, file housekeeping and outside observations. Each accepts an optional `why` string.
 
+An exact text edit (`str_replace`) is applied when its old text occurs exactly once in the file as it is now, even when a shell command, a formatter hook or you changed the file after the model read it. The reply then says that the file had changed and shows the edited lines with a few lines around them. Otherwise the edit is refused, and for a changed file the refusal shows the current text at the most likely place. Replacing a whole file or definition with `edit` needs the version the model read last.
+
 A repository search page can report `total=0` and `scan_complete=true` alongside `non_text_files=2`. The search found no matches in the text it could scan and skipped two files. A page with hits can also report skipped files. The count covers the search, so do not add it across pages. When the count is zero the field is omitted.
 
 A second identical empty search at the same revision keeps the exclusion count in the repeated search notice. Use another permitted lookup to check a relevant file. Repeating the same query cannot recover the skipped text.
@@ -52,6 +54,23 @@ def test_normalize():
 StateFrame checks that the test calls the helper and that the comparison uses the function's result. Calling `check()` alone would create a coroutine without running the assertion.
 
 When the ordinary check reader misses this pattern, StateFrame asks the existing reviewer to compare the test with the task. A follow-up question can use one more review call. Both calls leave room for the remaining checks and their possible replacements. Approval keeps the original test intact. Read its execution result to see whether the product met the requirement.
+
+## Generated checks that are async
+
+A generated check can also be a coroutine:
+
+```python
+from labels import normalize
+
+async def test_normalize():
+    assert await normalize("blue") == "BLUE"
+```
+
+If one of your pytest plugins runs such tests, it runs this one too. Otherwise StateFrame runs it with asyncio. Async fixtures from the check or your `conftest.py` share the event loop of the check. Tasks the check leaves running are cancelled, and the usual time limit applies.
+
+A failure is shown to the model with a note that the check may be wrong, and the run summary lists it. It does not stop the model from finishing. A failing check that is not async still can.
+
+StateFrame does this only for the checks it generated. If the model starts pytest itself in a shell, and for your own tests, only your plugins decide what runs.
 
 ## Reading pytest results
 
@@ -109,6 +128,8 @@ A literal replacement needs a single starting position. For example, `ana` occur
 
 A foreground reply shows the command (first 200 characters), exit code or timeout, elapsed time, shell policy, network mode and bounded merged stdout and stderr. It also lists authorized file effects, restored unauthorized effects and a changed environment identity when applicable. ANSI escapes are removed, carriage-return progress lines are collapsed and run, home and scratch paths are normalized. Binary output gets a byte-count notice. Text output initially keeps up to 6 KiB from each end with an omitted-byte count. Near the prompt limit, delivery shrinks further against a measurement of the whole request. The status and effect summary remain intact, and the tool tape retains the full observation; process output itself is retained only up to the supervisor's output cap. The shorter delivery states both its omitted observation bytes and bytes already omitted from process output. A zero exit code, including from a shell-run test command, does not satisfy the engine's completion checks.
 
+A command can exit with 0 although StateFrame removes what it created, for example `node_modules`, `build` or an `*.egg-info` folder. The reply then starts with `NOT KEPT:` and names the folders, because an install or build into them did not take effect.
+
 When a long command result is shortened, the next request may lose the beginning of the file change list. StateFrame checks whether the complete recorded list fits while keeping the command output already shown and all neighboring messages. If it fits, the next request includes the list. The check uses the recorded result and does not run the command again.
 
 When `job_wait` waits for text, a UTF-8 character can arrive in separate reads. The wait checks complete text while output is still arriving. Only retained output is available to a new wait, so an earlier match can already have left the buffer.
@@ -124,6 +145,23 @@ Background jobs receive a read-only working copy and a writable job scratch dire
 The frame carries a `jobs` section with IDs, shortened commands, state, exit codes, recent events and bounded new output. One sequenced snapshot is used throughout each logical request, including retries. The retained output ring is 1 MiB; older bytes can be lost and are counted. `done` stops remaining jobs before completion.
 
 Shell refusals use `REFUSED <CODE>: <reason>`: `SHELL_OFF`, `READ_ONLY_POLICY`, `DENIED_PROGRAM`, `ASK_DECLINED`, `NETWORK_OFF`, `JOB_LIMIT`, `SANDBOX_UNAVAILABLE`, `TIMEOUT` and `CLEANUP_FAILED`. `NETWORK_OFF` names `--shell-network full` for detected dependency-install commands. `TIMEOUT` includes partial output. `CLEANUP_FAILED` stops the run because effects cannot safely be inspected. Job controls use `UNKNOWN_JOB` and `BAD_CONDITION`; invalid background timeouts use `DENIED_PROGRAM`.
+
+### Several calls in one reply
+
+When the agent sends several calls in one reply, they run in the order given, and each gets its own result. A shell command sees the edits made before it. Its permissions, sandbox, limits and effect inspection are the same as for a single command.
+
+Whether later calls still run depends on the files the shell command left behind:
+
+| The shell command | Later shell commands and edits in the same reply |
+|---|---|
+| Exit code 0 | Run. |
+| Another exit code, no file changed (for example `grep` without a match, or a failing test command) | Run. The result shows the exit code. |
+| Another exit code after it changed files or installed packages | Held. |
+| Hit its time limit, was killed or was refused | Held. |
+
+A held call does not run. The agent is told which call failed, its exit code if it has one, and why the call was held. Lookups still run. Checks and `done` also run, except after a refusal or a time limit that changed no file: then they are held too. A failed lookup or test run changes no files, so it does not hold a later shell command.
+
+An edit of a file that an earlier shell command in the same reply changed follows the same rule as in a later reply: an exact text edit is applied when its old text occurs exactly once in the file as it is now, and replacing the whole file or a definition needs a new read first. After a refused edit, a later shell command in the same reply is held; see [Finishing a batch of edits](running.md#finishing-a-batch-of-edits).
 
 ## Command policy
 
@@ -242,7 +280,7 @@ Shell, job, Git, web and custom calls have durable intent and completion records
 | Local | Sandboxed shell with none or loopback network, custom tools marked `local` | Re-execute on the fresh working copy. Exit code, resulting workspace manifest and environment identity must match before recorded output is served. |
 | External | Full-network shell, host-mode shell, custom tools marked `external` | Refuse automatic replay. `stateframe resume <run-dir> --replay-external` explicitly repeats them, then applies the local comparison. Repetition can repeat an outside effect. |
 
-An intent without completion means the operation may have happened; resume refuses and asks for reconciliation and a new run. Tool divergence refuses resume, including checkpoint fallback. A shell-enabled resume restores the run environment from a checkpoint when one qualifies and otherwise replays from the start. Live jobs make checkpoints ineligible. The menu, tool schemas, job section, effects and newest exchange all count against the same request budget. Execution reply delivery shrinks against the measured whole request, while the original taped observation remains on disk. If the required minimum will not fit, StateFrame refuses the request rather than silently dropping authoritative state.
+An intent without completion means the operation may have happened; resume refuses and asks for reconciliation and a new run. The intent is written to disk before the operation starts. If a run stopped between the calls of its last reply, a call without an intent never started, so resume runs it. Tool divergence refuses resume, including checkpoint fallback. A shell-enabled resume restores the run environment from a checkpoint when one qualifies and otherwise replays from the start. Live jobs make checkpoints ineligible. The menu, tool schemas, job section, effects and newest exchange all count against the same request budget. Execution reply delivery shrinks against the measured whole request, while the original taped observation remains on disk. If the required minimum will not fit, StateFrame refuses the request rather than silently dropping authoritative state.
 
 ## Mutation units
 

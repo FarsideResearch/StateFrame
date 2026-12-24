@@ -20,9 +20,16 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict
 
+if __package__:
+    from .kernel_coroutine_checks import COROUTINE_NOTE, coroutine_checks, plugin_source
+else:
+    from kernel_coroutine_checks import COROUTINE_NOTE, coroutine_checks, plugin_source
+
 _LOGGER = logging.getLogger(__name__)
 _STATE_KEY = "witness_execution"
 _RESHOW_KEY = "witness_red_reshow"
+NOT_RAISED_NOTE = ("The check expected an exception here and none was raised. "
+                   "The check itself may be wrong, so this failure does not hold up done.")
 _FROZEN_KEY = "witness_frozen"
 _ATOM_CHECKS = "decomp_atom_checks"
 _OBSERVATION_LIMIT = 600
@@ -44,6 +51,10 @@ class WitnessVerdict:
     receipt_id: str
     source: str | None = None
     failure_location: str = ""
+    # The check expected an exception from the product and none was raised.
+    not_raised: bool = False
+    # StateFrame ran this coroutine check itself, because no pytest plugin of the project did.
+    coroutine: bool = False
 
 
 class FrozenAtomPass(TypedDict):
@@ -241,7 +252,8 @@ def _product_reds(state: object, scope: Literal["open", "scheduled", "status"]) 
     rail = _rail_state(state)
     advisory = rail[_STATE_KEY].get("advisory", {})
     reds = tuple(verdict for verdict in verdicts
-                 if verdict.outcome == "product_red" and verdict.receipt_id not in advisory)
+                 if verdict.outcome == "product_red" and verdict.receipt_id not in advisory
+                 and (scope != "open" or may_refuse_done(verdict)))
     admission = _testmaker_admission(rail)
     if not admission:
         return reds
@@ -258,6 +270,28 @@ def _product_reds(state: object, scope: Literal["open", "scheduled", "status"]) 
         elif scope == "status" or clause in live:
             result.append(red)
     return tuple(result)
+
+
+def may_refuse_done(verdict: WitnessVerdict) -> bool:
+    """Some failures are reported and never hold up done."""
+    return not (verdict.coroutine or verdict.not_raised)
+
+
+def only_reported(verdicts: Sequence[WitnessVerdict]) -> bool:
+    """True when every failure among the verdicts is one that may not refuse done."""
+    return not any(verdict.outcome == "product_red" and may_refuse_done(verdict) for verdict in verdicts)
+
+
+def waiting_coroutine_checks(state: object) -> frozenset[str]:
+    """Obligations whose last results are all from coroutine checks, none of them on the current tree."""
+    rail = _rail_state(state)
+    execution = rail.get(_STATE_KEY) if rail is not None else None
+    if not isinstance(execution, Mapping):
+        return frozenset()
+    rows = [row for row in execution["receipts"] if row.get("source") != _VISIBLE_SOURCE]
+    return frozenset(row["obligation_id"] for row in rows) - frozenset(
+        row["obligation_id"] for row in rows
+        if not row.get("coroutine") or row["revision"] == execution.get("revision"))
 
 
 def open_product_reds(state: object) -> tuple[WitnessVerdict, ...]:
@@ -314,6 +348,11 @@ def red_label(state: object, verdict: WitnessVerdict) -> str:
     if isinstance(execution, Mapping) and verdict.receipt_id in execution.get("regressed", {}):
         return REGRESSED_LABEL
     return RED_LABEL
+
+
+def red_note(verdict: WitnessVerdict) -> str:
+    """What a reader must know about a failing check besides its result."""
+    return COROUTINE_NOTE if verdict.coroutine else NOT_RAISED_NOTE if verdict.not_raised else ""
 
 
 def testmaker_red_was_delivered(state: object, verdict: WitnessVerdict) -> bool:
@@ -436,6 +475,7 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
     phases = {}
     failures = {}
     witness_lines = {}
+    not_raised = set()
     get_frozen_object = getattr(_imp, "get_frozen_object", None)
 
     @cache
@@ -489,12 +529,16 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
             deepest = ""
             origin = None
             witness_line = 0
+            raises_exit = False
             for frame, line in traceback.walk_tb(error.__traceback__):
                 if (phase == "call" and frame.f_globals.get("__name__") in {"unittest.case", "unittest.async_case"}
                         and frame.f_code.co_name in {"_callSetUp", "_callTearDown", "_callCleanup"}):
                     phase = "setup" if frame.f_code.co_name == "_callSetUp" else "teardown"
-                # The interpreter's virtual filename has no worktree path.
-                if interpreter_frame(frame):
+                if (frame.f_code.co_name == "__exit__"
+                        and frame.f_globals.get("__name__") in {"_pytest.raises", "_pytest.python_api"}):
+                    raises_exit = True
+                # The interpreter's virtual filename has no worktree path, nor has our own code.
+                if interpreter_frame(frame) or frame.f_globals is coroutine_checks.__globals__:
                     continue
                 path = Path(frame.f_code.co_filename)
                 path = (root / path).resolve()
@@ -520,6 +564,13 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
             outcome = "setup_error"
             if phase == "call" and (product_frame or isinstance(error, AssertionError)):
                 outcome = "product_red"
+            # pytest.raises found no exception. pytest.fail() in the check raises the same
+            # type with any text, so the raising frame decides, not the message.
+            missing_raise = (outcome == "setup_error" and phase == "call" and raises_exit and witness_line > 0
+                             and isinstance(error, pytest.fail.Exception) and str(error).startswith("DID NOT RAISE"))
+            if missing_raise:
+                outcome = "product_red"
+                not_raised.add(phase)
             construction = outcome == "setup_error" and (phase in {"collect", "setup"} or origin == witness)
             message = str(error)
             if verbose:
@@ -528,13 +579,16 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
             if construction:
                 failure = construction_prefix + failure
             frame_location = deepest or product_frame
+            if missing_raise:
+                frame_location = f"{witness.relative_to(root).as_posix()}:{witness_line}"
             frame_suffix = f" [{frame_location}]"[:300] if frame_location and not construction else ""
             failures[phase] = [outcome, failure[:600 - len(frame_suffix)] + frame_suffix]
             witness_lines[phase] = witness_line
 
+    coroutines = coroutine_checks([witness])
     status = pytest.main(
         ["-vv" if verbose else "-q", "--tb=no", "-p", "no:cacheprovider", "--rootdir", str(root), "--", selector],
-        plugins=[Observation()],
+        plugins=[Observation(), coroutines],
     )
     outcome, observation = "setup_error", f"LookupError: pytest node not found ({selector})"
     reported = None
@@ -559,16 +613,25 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
     result = [selected, outcome, observation[:600]]
     if verbose:
         result.append(witness_lines.get(reported, 0))
+    # One dictionary: the host reads a single trailing entry.
+    facts = {name: True for name, on in (("not_raised", reported in not_raised), ("coroutine", coroutines.ran)) if on}
+    if facts:
+        result.append(facts)
     print(result_prefix + json.dumps(result, ensure_ascii=True))
     return int(status)
 
 
+def _child_script(python_paths: Sequence[str]) -> str:
+    return ("import sys, pytest\nsys.path[:0] = " + repr(list(python_paths))
+            + "\n" + plugin_source() + "\n" + inspect.getsource(_pytest_child)
+            + "\nraise SystemExit(_pytest_child(*sys.argv[1:]))")
+
+
 def _tree_revision(root: Path) -> str:
-    from kernel_blind_witness import _WITNESS_COPY_IGNORED
-    from kernel_effects import EffectError, manifest_digest, scan
+    from kernel_effects import EffectError, manifest_digest, scan_project
 
     try:
-        manifest = scan(root, exclude=lambda path: path.rpartition("/")[2] in _WITNESS_COPY_IGNORED)
+        manifest = scan_project(root)
     except (OSError, EffectError, ValueError) as error:
         _LOGGER.warning("Witness tree revision unavailable (%s)", type(error).__name__)
         return ""
@@ -578,15 +641,13 @@ def _tree_revision(root: Path) -> str:
 def product_revision(root: Path) -> str:
     """Identify the product files alone, so a receipt can be matched to delivered bytes.
 
-    Generated check files and caches are left out; they are not part of a delivery.
+    Generated check files, caches and tool reports are left out: a check rewrites them.
     Empty when the tree cannot be read, which matches nothing.
     """
-    from kernel_blind_witness import _WITNESS_COPY_IGNORED
-    from kernel_effects import EffectError, scan
+    from kernel_effects import EffectError, scan_project
 
     try:
-        manifest = scan(Path(root).resolve(), exclude=lambda path: (
-            path == "tests/_witness" or path.rpartition("/")[2] in _WITNESS_COPY_IGNORED))
+        manifest = scan_project(Path(root).resolve(), exclude=lambda path: path == "tests/_witness")
     except (OSError, EffectError, ValueError) as error:
         _LOGGER.warning("Witness product revision unavailable (%s)", type(error).__name__)
         return ""
@@ -624,9 +685,13 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                       journal: object, timeout: float, *, frozen: bytes | None = None,
                       retain_product_frame: bool = False,
                       lines: dict[str, int] | None = None,
+                      not_raised: set[str] | None = None,
+                      coroutines: set[str] | None = None,
                       ) -> tuple[tuple[str, ...], str, str]:
     """Run one node in the sandbox. ``lines`` (focused failing check) asks for a verbose run
-    and receives the failing witness line per selector."""
+    and receives the failing witness line per selector. ``not_raised`` receives the selector
+    when its failure is an expected exception that was not raised, ``coroutines`` when
+    StateFrame ran it as a coroutine."""
     from kernel_blind_witness import (
         _copy_witness_workspace,
         _run_witness_sandboxed,
@@ -648,11 +713,7 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
             if frozen is not None:
                 _overlay_frozen(workspace, path, frozen)
             environment = _witness_test_environment(workspace)
-            script = (
-                "import sys, pytest\nsys.path[:0] = " + repr(environment["PYTHONPATH"].split(os.pathsep))
-                + "\n" + inspect.getsource(_pytest_child)
-                + "\nraise SystemExit(_pytest_child(*sys.argv[1:]))"
-            )
+            script = _child_script(environment["PYTHONPATH"].split(os.pathsep))
             execution = _run_witness_sandboxed(
                 [_witness_test_python(), "-I", "-B", "-c", script, selector, str(workspace),
                  _RESULT_PREFIX, CONSTRUCTION_PREFIX,
@@ -672,6 +733,7 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
     if line.startswith(_RESULT_PREFIX):
         try:
             payload = json.loads(line[len(_RESULT_PREFIX):])
+            facts = payload.pop() if isinstance(payload, list) and payload and isinstance(payload[-1], dict) else {}
             witness_line = payload.pop() if lines is not None and isinstance(payload, list) and len(
                 payload) == 4 else 0
             selected, outcome, observation = payload
@@ -697,15 +759,21 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                                             f"{error_type} in {selector} at revision {revision}")
                 if lines is not None and type(witness_line) is int and witness_line > 0:
                     lines[selector] = witness_line
+                if not_raised is not None and facts.get("not_raised") is True:
+                    not_raised.add(selector)
+                if coroutines is not None and facts.get("coroutine") is True:
+                    coroutines.add(selector)
                 return tuple(selected), outcome, observation[:_OBSERVATION_LIMIT]
     return (), "setup_error", "WorkspaceError: no valid host observation for selected node"
 
 
 def _verdict(ident: str, node: str, revision: str, outcome: str, observation: str,
-             *, source: str | None = None) -> WitnessVerdict:
+             *, source: str | None = None, not_raised: bool = False,
+             coroutine: bool = False) -> WitnessVerdict:
     identity = json.dumps((ident, node, revision, outcome, observation), ensure_ascii=True)
     receipt_id = "witness-receipt:" + hashlib.sha256(identity.encode()).hexdigest()
-    return WitnessVerdict(ident, node, revision, outcome, observation, receipt_id, source)
+    return WitnessVerdict(ident, node, revision, outcome, observation, receipt_id, source,
+                          not_raised=not_raised, coroutine=coroutine)
 
 
 def _atom_verdict(verdict: WitnessVerdict, source: Mapping, attempt: int) -> WitnessVerdict:
@@ -803,6 +871,8 @@ def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
         return [_verdict(ident, f"{path}::test_{ident}_behavior", revision, "setup_error",
                          observation)]
     deadline = time.monotonic() + timeout
+    not_raised: set[str] = set()
+    coroutines: set[str] = set()
 
     def run(selector: str) -> tuple[tuple[str, ...], str, str]:
         remaining = deadline - time.monotonic()
@@ -810,8 +880,9 @@ def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
             return (), "setup_error", "TimeoutError: witness exhausted its time limit"
         verbose = {"lines": lines} if lines is not None else {}
         if use_frozen:
-            return _execute_selector(root, selector, ident, revision, journal, remaining, frozen=source, **verbose)
-        return _execute_selector(root, selector, ident, revision, journal, remaining, **verbose)
+            verbose["frozen"] = source
+        return _execute_selector(root, selector, ident, revision, journal, remaining,
+                                 not_raised=not_raised, coroutines=coroutines, **verbose)
 
     verdicts = []
     for selector in _selectors(source, path, ident):
@@ -819,9 +890,12 @@ def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
         if selected and all(node.startswith(selector + "[") and node.endswith("]") for node in selected):
             for node in dict.fromkeys(selected):
                 _, outcome, observation = run(node)
-                verdicts.append(_verdict(ident, node, revision, outcome, observation))
+                verdicts.append(_verdict(ident, node, revision, outcome, observation, not_raised=node in not_raised,
+                                         coroutine=node in coroutines))
         else:
-            verdicts.append(_verdict(ident, selector, revision, outcome, observation))
+            verdicts.append(_verdict(ident, selector, revision, outcome, observation,
+                                     not_raised=selector in not_raised,
+                                     coroutine=selector in coroutines))
     return verdicts
 
 
@@ -831,10 +905,14 @@ def _execute_atom_node(root: Path, ident: str, node: str, revision: str,
     if frozen is None:
         return _verdict(ident, node, revision, "setup_error", "frozen witness unavailable")
     deadline = time.monotonic() + timeout
-    options = {"retain_product_frame": True} if retain_product_frame else {}
+    not_raised: set[str] = set()
+    coroutines: set[str] = set()
+    options = {"not_raised": not_raised, "coroutines": coroutines,
+               **({"retain_product_frame": True} if retain_product_frame else {})}
     selected, outcome, observation = _execute_selector(
         root, node, ident, revision, journal, timeout, frozen=frozen, **options)
-    verdict = _verdict(ident, node, revision, outcome, observation)
+    verdict = _verdict(ident, node, revision, outcome, observation, not_raised=node in not_raised,
+                       coroutine=node in coroutines)
     if (expand_case and len(selected) == 1 and selected[0].startswith(node + "[")
             and selected[0].endswith("]") and not is_construction_defect(verdict)):
         node = selected[0]
@@ -843,7 +921,8 @@ def _execute_atom_node(root: Path, ident: str, node: str, revision: str,
             return _verdict(ident, node, revision, "setup_error", "TimeoutError: pytest node exceeded its time limit")
         _, outcome, observation = _execute_selector(
             root, node, ident, revision, journal, remaining, frozen=frozen, **options)
-        return _verdict(ident, node, revision, outcome, observation)
+        return _verdict(ident, node, revision, outcome, observation, not_raised=node in not_raised,
+                        coroutine=node in coroutines)
     return verdict
 
 
@@ -987,7 +1066,8 @@ def execute_current(root: Path, state: dict, journal: object,
                 plan.note_carried(ident)
                 carried.add(ident)
                 kept = [replace(_verdict(ident, row.node_id, revision, row.outcome, row.observation,
-                                         source=row.source), failure_location=row.failure_location)
+                                         source=row.source, not_raised=row.not_raised, coroutine=row.coroutine),
+                                failure_location=row.failure_location)
                         for row in old]
                 if focus_lines is not None:
                     focus_lines.carry(old, kept)
@@ -1066,7 +1146,12 @@ def execute_current(root: Path, state: dict, journal: object,
     if routing:
         for verdict in unrouted:
             if verdict.obligation_id not in carried:
-                _emit(emitter, "witness_executed", **asdict(verdict), product=product)
+                fields = asdict(verdict)
+                if not verdict.not_raised:
+                    del fields["not_raised"]
+                if not verdict.coroutine:
+                    del fields["coroutine"]
+                _emit(emitter, "witness_executed", **fields, product=product)
         for verdict, route in events:
             fields = _receipt_fields(verdict)
             fields.pop("source")
@@ -1170,11 +1255,10 @@ def _revision_plan(root: Path, revision: str, previous: Mapping) -> object | Non
     limits = bounds()
     if limits is None:
         return None
-    from kernel_blind_witness import _WITNESS_COPY_IGNORED
     from kernel_effects import EffectError
 
     try:
-        digests = tree_digests(root, lambda path: path.rpartition("/")[2] in _WITNESS_COPY_IGNORED)
+        digests = tree_digests(root)
     except (OSError, EffectError, ValueError) as error:
         _LOGGER.warning("Bounded witness execution unavailable (%s); running every check",
                         type(error).__name__)
@@ -1227,6 +1311,9 @@ def compact_status(state: object) -> str:
         label = " (previously passing)" if verdict.receipt_id in regressed else ""
         lines.append(f"  FAIL {verdict.node_id}{label}: {_first_failure_line(verdict.observation)}")
     lines.append(f"Detail for {detailed.node_id}:\n{detailed.observation}")
+    if note := next(filter(None, map(red_note, reds)), ""):
+        names = ", ".join(verdict.node_id for verdict in reds if red_note(verdict))
+        lines.append(f"About {names}: {note}")
     return "\n".join(lines)
 
 
@@ -1263,6 +1350,10 @@ def _receipt_fields(verdict: WitnessVerdict) -> dict[str, object]:
     fields = asdict(verdict)
     if not verdict.failure_location:
         del fields["failure_location"]
+    if not verdict.not_raised:
+        del fields["not_raised"]
+    if not verdict.coroutine:
+        del fields["coroutine"]
     return fields
 
 

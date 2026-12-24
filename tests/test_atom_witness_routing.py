@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import enginecheck
 import kernel_blind_witness
+import kernel_plateau_stop
 import kernel_witness_execution as execution
 import pytest
 from kernel_first_green_disclosure import carry_witness_reds, settle_witness_reds
@@ -141,8 +142,6 @@ def test_coupled_completion_leaves_construction_with_the_author(rail, monkeypatc
 @pytest.mark.parametrize(("source", "line", "node"), [
     (CHECK, 0, NODE),
     (CHECK, 4, f"{PATH}::test_missing"),
-    (("import pytest\nfrom sample import value\n\ndef test_value():\n"
-      "    with pytest.raises(ValueError):\n        value()\n"), 5, NODE),
 ])
 def test_unvalidated_or_unsupported_outcome_stays_unresolved(rail, source, line, node):
     rail.register(source, line=line, node=node)
@@ -151,6 +150,23 @@ def test_unvalidated_or_unsupported_outcome_stays_unresolved(rail, source, line,
     assert execution.list_construction_defects(rail.state) == ()
     assert [row["route"] for row in rail.rows("decomp_atom_routed")] == ["unresolved"]
     assert (verdict.outcome, verdict.observation) == ("setup_error", "")
+
+
+@pytest.mark.host_sandbox
+def test_a_missing_exception_is_shown_and_does_not_refuse_done(rail, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    rail.register(("import pytest\nfrom sample import value\n\ndef test_value():\n"
+                   "    with pytest.raises(ValueError):\n        value()\n"), line=5)
+    verdict, = rail.execute()
+    assert (verdict.outcome, verdict.not_raised) == ("product_red", True)
+    assert [row["route"] for row in rail.rows("decomp_atom_routed")] == ["product_red"]
+    assert execution.open_product_reds(rail.state) == ()
+    assert execution.scheduled_product_reds(rail.state) == (verdict,)
+    assert kernel_plateau_stop.red_ids(rail.runtime) == frozenset()
+    assert execution.NOT_RAISED_NOTE in execution.compact_status(rail.state)
+    ((_, block),), _ = rail.carry()
+    assert block.endswith(
+        f"DID NOT RAISE <class 'ValueError'> [{PATH}:5]\n{execution.NOT_RAISED_NOTE}")
 
 
 @pytest.mark.parametrize("recovers", [False, True])

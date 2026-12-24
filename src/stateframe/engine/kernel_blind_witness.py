@@ -38,12 +38,14 @@ from stateframe.test_runners import (
 
 try:
     import kernel_witness_execution as _witness_execution
+    from kernel_coroutine_checks import COROUTINE_PROPERTY, plugin_source
     from kernel_crossfile_extract import Def, extract_facts
     from kernel_crossfile_index import CrossFileIndex
     from kernel_obligation_ledger import vacuous_reason
     from kernel_reason_log import emit_refusal
 except ImportError:  # package imports outside the engine's normal sys.path wiring
     from . import kernel_witness_execution as _witness_execution
+    from .kernel_coroutine_checks import COROUTINE_PROPERTY, plugin_source
     from .kernel_crossfile_extract import Def, extract_facts
     from .kernel_crossfile_index import CrossFileIndex
     from .kernel_obligation_ledger import vacuous_reason
@@ -89,6 +91,8 @@ _GREEN = frozenset({"green", "pass", "passed", "ok", "success", "successful"})
 _RED = frozenset({"red", "fail", "failed", "failure", "error", "errored", "rejected"})
 _EXEMPT = frozenset({"UNMET", "DISPUTED", "SUPERSEDED"})
 _DROPPED_SETUP = "witness dropped (setup)"
+# A failure that is recorded and shown, and that does not refuse done.
+_REPORTED = "reported"
 _DROPPED_CAPACITY = "witness dropped (capacity)"
 _INVALID_SETUP_ERRORS = (
     "NameError", "TypeError", "AttributeError", "ImportError", "ModuleNotFoundError",
@@ -2794,6 +2798,8 @@ def _receipt_status(
             or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None
             or not isinstance(digest, str) or digest != expected_digest):
         return "missing"
+    if receipt.get("status") == _REPORTED:
+        return _REPORTED
 
     def count(value: object) -> int | None:
         if type(value) is int:
@@ -2882,6 +2888,7 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
     atom_bindings = _witness_execution.atom_checks(_state_mapping(state))
     executed = _executed_witness_statuses(verdicts, frozenset(atom_bindings)) if verdicts else {}
     atom_paths = {row["path"] for row in atom_bindings.values()}
+    waiting = _witness_execution.waiting_coroutine_checks(_state_mapping(state)) if exact else frozenset()
     records = _witness_records(state)
     results: dict[str, tuple[str, str]] = {}
     for obligation_id in _obligation_ids(state):
@@ -2903,6 +2910,9 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
         if exact:
             if obligation_id in executed:
                 results[obligation_id] = executed[obligation_id]
+            elif obligation_id in waiting:
+                # The run limit left it out on this tree. It could not refuse done with a result either.
+                results[obligation_id] = (_REPORTED, "")
             elif path in atom_paths:
                 results[obligation_id] = ("unresolved", "")
             continue
@@ -2912,6 +2922,8 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
             if status == "red":
                 results[obligation_id] = (status, _receipt_tail(receipt, obligation_id))
                 break
+            if status == _REPORTED:
+                results[obligation_id] = (status, _receipt_tail(receipt, obligation_id))
             statuses.add(status)
         else:
             if statuses == {"green"}:
@@ -2925,6 +2937,8 @@ def _executed_witness_statuses(verdicts, atom_ids=frozenset()) -> dict[str, tupl
         outcome = _witness_execution.obligation_outcome(rows)
         if outcome == "pass":
             results[ident] = ("green", "")
+        elif outcome == "product_red" and _witness_execution.only_reported(rows):
+            results[ident] = (_REPORTED, next(row.observation for row in rows if row.outcome == outcome))
         elif outcome == "setup_error" and (ident in atom_ids or _witness_execution.decomp_atoms_enabled()):
             # Construction verdicts stay with the author queue (never a red); product reds
             # are unaffected here and keep their delivery path.
@@ -2932,6 +2946,8 @@ def _executed_witness_statuses(verdicts, atom_ids=frozenset()) -> dict[str, tupl
         else:
             verdict = next(row for row in rows if row.outcome == outcome)
             status = "red" if outcome == "product_red" else _DROPPED_SETUP
+            if status == "red" and _witness_execution.only_reported(rows):
+                status = _REPORTED
             if status == _DROPPED_SETUP and any(_witness_execution.workspace_unavailable(row) for row in rows):
                 status = "missing"
             results[ident] = (status, verdict.observation)
@@ -2957,7 +2973,7 @@ def witness_gate(state: object, receipts: object) -> tuple[bool, tuple[str, ...]
     author_failed = {obligation_id for obligation_id, raw in records.items()
                      if isinstance(raw, Mapping) and raw.get("status") == "missing"}
     open_ids = tuple(obligation_id for obligation_id, (status, _) in results.items()
-                     if status not in {"green", _DROPPED_SETUP, "unresolved"} and obligation_id not in exempt
+                     if status not in {"green", _DROPPED_SETUP, "unresolved", _REPORTED} and obligation_id not in exempt
                      and not (status == "missing" and obligation_id in author_failed))
     # Atom-bound reds are delivered by the routing carrier; every other witness keeps its tail.
     atom_ids = _witness_execution.atom_checks(_state_mapping(state))
@@ -3185,8 +3201,9 @@ def _copy_witness_workspace(
         )
         return detail
 
-    def ignore(_directory: str, names: list[str]) -> set[str]:
-        return set(names) & _WITNESS_COPY_IGNORED
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        # Folders only: a project file may be called ``build``, and the copy must hold every project file.
+        return {name for name in set(names) & _WITNESS_COPY_IGNORED if (Path(directory) / name).is_dir()}
 
     try:
         shutil.copytree(root, destination, symlinks=True, ignore=ignore)
@@ -3581,6 +3598,11 @@ def _junit_setup_error(
     return None
 
 
+def ran_as_coroutine(case: ElementTree.Element) -> bool:
+    """StateFrame ran this test as a coroutine, so its failure is reported and never refuses done."""
+    return any(row.get("name") == COROUTINE_PROPERTY for row in case.iter("property"))
+
+
 def _junit_failure_tail(cases: Sequence[ElementTree.Element]) -> str:
     for case in cases:
         issue = case.find("failure")
@@ -3655,9 +3677,10 @@ def _witness_pytest_command(
         test_python,
         "-c",
         (
+            plugin_source() + "\n"
             "import sys, pytest; split = sys.argv.index('--'); "
             "sys.path[:0] = sys.argv[1:split]; "
-            "raise SystemExit(pytest.main(sys.argv[split + 1:]))"
+            "raise SystemExit(pytest.main(sys.argv[split + 1:], plugins=[coroutine_checks(sys.argv[-1:])]))"
         ),
         *environment["PYTHONPATH"].split(os.pathsep),
         "--",
@@ -3787,6 +3810,10 @@ def _triage_witness_sandbox(
         for case in cases
         if case.find("failure") is not None or case.find("error") is not None
     ]
+    if failure_cases and all(ran_as_coroutine(case) for case in failure_cases):
+        tail = _junit_failure_tail(failure_cases)
+        receipt = {"status": _REPORTED, "tail": tail, "sha256": digest}
+        return _REPORTED, _record_final_witness_status(journal, obligation_id, _REPORTED, tail), receipt
     if failure_cases:
         tail = (completed_output[-1200:] if missing_product_import
                 else _junit_failure_tail(failure_cases))

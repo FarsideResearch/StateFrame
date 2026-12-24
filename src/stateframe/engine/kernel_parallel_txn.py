@@ -12,10 +12,10 @@ from typing import Mapping, Sequence
 
 if __package__:
     from .kernel_parallel_records import (ExecutionState, ProposalEntry, RecoveryDescriptor, TxnDisposition,
-                                          TxnRecord, canonical_json)
+                                          TxnRecord, canonical_json, names_in_order)
 else:
     from kernel_parallel_records import (ExecutionState, ProposalEntry, RecoveryDescriptor, TxnDisposition,
-                                         TxnRecord, canonical_json)
+                                         TxnRecord, canonical_json, names_in_order)
 
 
 class TxnStoreError(RuntimeError):
@@ -27,7 +27,7 @@ def _manifest_with_overrides(workspace: Path, overrides: Mapping[str, tuple[str,
     paths = {path.relative_to(workspace).as_posix() for path in Path(workspace).rglob('*')
              if not path.is_dir() or path.is_symlink()}
     paths.update(overrides)
-    for relative in sorted(paths):
+    for relative in names_in_order(paths):
         path = workspace / relative
         if relative in overrides:
             sha256, mode = overrides[relative]
@@ -58,13 +58,14 @@ def pre_manifest_blob(workspace: Path) -> bytes:
     """The authenticated before-state blob supplied beside after-state blobs to decide()."""
     root = Path(workspace)
     result = []
-    for path in sorted(root.rglob('*')):
-        if path.is_dir() and not path.is_symlink():
-            continue
+    names = names_in_order(path.relative_to(root).as_posix() for path in root.rglob('*')
+                           if not path.is_dir() or path.is_symlink())
+    for name in names:
+        path = root / name
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode):
-            raise TxnStoreError(f'unsupported workspace file {path.relative_to(root)}')
-        result.append(canonical_json({'path': path.relative_to(root).as_posix(), 'kind': 'file',
+            raise TxnStoreError(f'unsupported workspace file {name}')
+        result.append(canonical_json({'path': name, 'kind': 'file',
                                       'mode': stat.S_IMODE(mode), 'sha256': _hash_file(path)}) + b'\n')
     return b''.join(result)
 
@@ -89,7 +90,7 @@ def _read_pre_manifest(data: bytes, digest: str) -> dict[str, dict]:
             rows[row['path']] = row
     except (ValueError, TypeError, KeyError) as exc:
         raise TxnStoreError(f'invalid pre-manifest: {exc}') from exc
-    if b''.join(canonical_json(rows[path]) + b'\n' for path in sorted(rows)) != data:
+    if b''.join(canonical_json(rows[path]) + b'\n' for path in names_in_order(rows)) != data:
         raise TxnStoreError('noncanonical pre-manifest')
     return rows
 
@@ -100,7 +101,7 @@ def _expected_post_manifest(before_rows: Mapping[str, dict], entries: Sequence[P
         rows[entry.path] = {'path': entry.path, 'kind': 'file',
                             'mode': entry.mode, 'sha256': entry.after_sha256}
     digest = hashlib.sha256()
-    for path in sorted(rows):
+    for path in names_in_order(rows):
         digest.update(canonical_json(rows[path]))
         digest.update(b'\n')
     return digest.hexdigest()

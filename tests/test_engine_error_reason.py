@@ -50,6 +50,34 @@ def test_seal_failure_reason_is_unchanged():
     assert reason == "engine could not seal request 8: bad seal (HARNESS_CONTRACT)"
 
 
+@pytest.mark.parametrize("cause, hint", [("workspace_changed", True), (None, False)])
+def test_a_stop_after_an_outside_file_change_says_so_and_offers_resume(cause, hint):
+    terminal = {"result": "HARNESS_CONTRACT", "error_message": "source_revision_replan_exhausted",
+                **({"stop_cause": cause} if cause else {})}
+    summary = {"requests": 1, "runtime_outcome": "engine_error", "engine_terminal": terminal}
+    summary["engine_error_reason"] = reason = outcomes.engine_error_reason(summary)
+    assert reason.startswith(
+        "a file in the working copy kept changing while request 2 was prepared: " if cause else
+        "engine could not seal request 2: ")
+    assert outcomes.resume_hint_applies(summary) is hint
+
+
+@pytest.mark.parametrize("result", ["ERROR", "ACCEPTED"])
+def test_a_finished_result_that_could_not_be_stored_has_a_reason(result):
+    terminal = {"result": result, "submission_error": "DONE_CAPTURE_ERROR", "error_type": "OSError",
+                "error_message": "[Errno 28] No space left on device"}
+    projected = outcomes.project({"engine_terminal": terminal, "child_exit_code": 0})
+    assert projected["runtime_outcome"] == "engine_error"
+    assert projected["engine_error_reason"] == (
+        "the model finished, but its result could not be stored: "
+        "OSError: [Errno 28] No space left on device")
+    summary = {"engine_terminal": terminal, **projected}
+    assert outcomes.exit_code(summary) == 2
+    assert outcomes.resume_hint_applies(summary)
+    other = outcomes.project({"engine_terminal": {"result": "ERROR"}, "child_exit_code": 0})
+    assert other["runtime_outcome"] == "missing_result" and "engine_error_reason" not in other
+
+
 def test_successful_terminal_has_no_engine_error_reason():
     assert outcomes.engine_error_reason({"engine_terminal": {"result": "SUBMITTED"}}) is None
 

@@ -1,7 +1,7 @@
 """Versioned, strict wire records for parallel subframes."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import copy
 from dataclasses import dataclass, field, fields
 import hashlib
@@ -56,6 +56,15 @@ class ParallelConfigError(ValueError):
 def canonical_json(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                       allow_nan=False).encode("utf-8")
+
+
+def names_in_order(names: Iterable[str]) -> list[str]:
+    """The one order of file and folder names in subframe records, for writers and for readers.
+
+    Text order of the whole relative name. Sorting Path objects compares folder by folder instead and
+    puts pkg/a.py before pkg.py, so a list written that way is refused here.
+    """
+    return sorted(names)
 
 
 def _encode(value: Any) -> Any:

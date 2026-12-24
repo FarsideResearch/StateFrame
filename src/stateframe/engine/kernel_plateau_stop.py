@@ -279,10 +279,10 @@ def checks_green(runtime: object) -> bool | None:
 
 
 def _red_witnesses(runtime: object) -> set[str]:
-    from kernel_witness_execution import current_verdicts
+    from kernel_witness_execution import current_verdicts, may_refuse_done
 
     return {f"witness:{row.obligation_id}:{row.node_id}"[:_MAX_ID_CHARS]
-            for row in current_verdicts(runtime) if row.outcome == "product_red"}
+            for row in current_verdicts(runtime) if row.outcome == "product_red" and may_refuse_done(row)}
 
 
 def red_ids(runtime: object) -> frozenset[str]:
