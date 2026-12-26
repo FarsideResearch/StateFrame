@@ -87,6 +87,7 @@ _SKIP_DIRS = frozenset({
 })
 _README_ORDER = ("readme.md", "readme.rst", "readme.txt", "readme.adoc", "readme.markdown", "readme")
 _HEADER = re.compile(r"=== (?P<path>[^\n]+) \((?P<size>\d+) bytes\) ===\n")
+_CUT_NOTICE = re.compile(r"\[truncated: showing \d+ of \d+ bytes\]\n?\Z")
 _TRUNCATION_NOTE = "[truncated: showing {shown} of {size} bytes]\n"
 # Path-like words; filtered to existing documentation files after matching.
 _REFERENCE = re.compile(r"(?<![\w.~/:@-])(?:\./)?[\w][\w.-]*(?:/[\w][\w.-]*)*/?")
@@ -766,6 +767,15 @@ def _fit(text: str, start: int, end: int, target: int) -> list[tuple[int, int]]:
     return result
 
 
+@dataclass(frozen=True)
+class ExtractionUnit:
+    """Rendered documents and their original, half-open character spans in the spec."""
+
+    text: str
+    # (start in rendered unit, start in spec, exclusive end in spec), excluding headers.
+    spans: tuple[tuple[int, int, int], ...]
+
+
 def extraction_units(text: str, *, target: int | None = None,
                      limit: int | None = None) -> tuple[str, ...]:
     """Document text for each per-section extraction ask; () when one ask covers the spec.
@@ -774,6 +784,12 @@ def extraction_units(text: str, *, target: int | None = None,
     until at most ``limit`` units remain. Every unit is a run of verbatim
     substrings of ``text``, so quotes taken from a unit validate against it.
     """
+    return tuple(unit.text for unit in extraction_groups(text, target=target, limit=limit))
+
+
+def extraction_groups(text: str, *, target: int | None = None,
+                      limit: int | None = None) -> tuple[ExtractionUnit, ...]:
+    """Retain the packer's spans alongside the exact text sent for each ask."""
     target = section_bytes() if target is None else target
     limit = max_sections() if limit is None else limit
     _task, blocks = split_spec(text)
@@ -791,6 +807,35 @@ def extraction_units(text: str, *, target: int | None = None,
     if len(units) <= 1:
         return ()
     return tuple(_render_unit(text, blocks, unit) for unit in units)
+
+
+def document_quote_start(text: str, quote: str, unit: ExtractionUnit | None = None) -> int | None:
+    """A unique literal in this ask, wholly inside one original document segment."""
+    task, blocks = split_spec(text)
+    if not blocks or not quote.strip() or quote in task:
+        return None
+    visible = unit_spec(text, unit.text) if unit is not None else text
+    first = visible.find(quote)
+    if first < 0 or visible.find(quote, first + 1) >= 0:
+        return None
+    start = first
+    if unit is not None:
+        local = first - (len(visible) - len(unit.text))
+        for offset, low, high in unit.spans:
+            start = low + local - offset
+            if low <= start and start + len(quote) <= high:
+                break
+        else:
+            return None
+    end = start + len(quote)
+    for block in blocks:
+        if block.start <= start and end <= block.end:
+            # The host's truncation notice is visible but is not document text.
+            note = _CUT_NOTICE.search(text, block.start, block.end)
+            if (note is None or end <= note.start()) and text[start:end] == quote:
+                return start
+            break
+    return None
 
 
 def _pack(text: str, blocks: Sequence[DocumentBlock], target: int) -> list[list[tuple[int, int, int]]]:
@@ -812,16 +857,20 @@ def _pack(text: str, blocks: Sequence[DocumentBlock], target: int) -> list[list[
     return units
 
 
-def _render_unit(text: str, blocks: Sequence[DocumentBlock], unit: Sequence[tuple[int, int, int]]) -> str:
+def _render_unit(text: str, blocks: Sequence[DocumentBlock],
+                 unit: Sequence[tuple[int, int, int]]) -> ExtractionUnit:
     parts: list[str] = []
+    spans: list[tuple[int, int, int]] = []
+    cursor = 0
     for index, start, end in unit:
         block = blocks[index]
-        if start == block.start:
-            parts.append(text[block.header_start:block.start])
-        else:
-            parts.append(f"=== {block.path} (part) ===\n")
-        parts.append(text[start:end])
-    return "".join(parts)
+        header = (text[block.header_start:block.start] if start == block.start
+                  else f"=== {block.path} (part) ===\n")
+        parts.extend((header, text[start:end]))
+        cursor += len(header)
+        spans.append((cursor, start, end))
+        cursor += end - start
+    return ExtractionUnit("".join(parts), tuple(spans))
 
 
 def unit_spec(text: str, unit: str) -> str:
@@ -843,8 +892,9 @@ def journal_selection(journal: object, sources: SpecSources) -> None:
 
 
 __all__ = [
-    "DOCUMENTS_MARKER", "DocumentBlock", "SelectedSource", "SpecSources", "document_label_at",
-    "enabled", "extraction_units", "file_bytes", "guards_enabled", "journal_selection",
+    "DOCUMENTS_MARKER", "DocumentBlock", "ExtractionUnit", "SelectedSource", "SpecSources",
+    "document_label_at", "document_quote_start", "enabled", "extraction_groups",
+    "extraction_units", "file_bytes", "guards_enabled", "journal_selection",
     "max_sections", "render", "section_bytes", "select", "split_spec", "task_region_end",
     "total_bytes", "unit_spec",
 ]

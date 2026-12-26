@@ -35,6 +35,8 @@ Stop a run with Ctrl-C, also while the model is answering, and continue it with 
 
 With no endpoint flags, `stateframe run` uses the default `hosted` profile: export `DEEPINFRA_API_KEY` and go. To use a local server like the example above, add `--profile r2hc3`. For another hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.
 
+For a pytest task that depends on a project document, name the file and the sections you want checked. For example, ask the hosted profile to “Handle blank rows as specified in Imports. Handle blank rows as specified in Exports. Follow `docs/format.md`.”
+
 For an optional closing check based on the task's own sentences, set `STATEFRAME_REQUIREMENT_RECHECK=on` in the shell before starting StateFrame. It is off by default. See [the running guide](docs/guide/running.md#closing-check-requirement-recheck) for when the check applies and its measured results.
 
 Mutation helpers are optional and off by default. On Apple silicon, first [build the guest](docs/guide/mutations.md#apple-silicon-setup) from the matching source checkout. Linux uses the host sandbox. From the package directory, run the sandbox selftest, then ask the shipped `file_facts` helper to inspect a bundled file without granting network or write access. The helper also recognizes UTF-16 and UTF-32 text with a byte order mark.

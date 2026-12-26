@@ -12,13 +12,16 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
-from kernel_reason_log import emit_refusal
 from kernel_issue_order import issue_order, natural_key
+from kernel_reason_log import emit_refusal
 from kernel_sentence_boundaries import sentence_ranges
+
+if TYPE_CHECKING:
+    from kernel_spec_sources import ExtractionUnit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -412,14 +415,15 @@ def extract_spec_obligations(
             state[STATE_KEY] = SpecObligationState(task_text, digest, (), False)
         return ()
     budget: dict[str, int] = {"max_tokens": first_ask}
-    units = _sources().extraction_units(task_text) if _sources().enabled() else ()
+    units = _sources().extraction_groups(task_text) if _sources().enabled() else ()
+    origins: dict[str, int | None] = {}
     if units:
-        initial_rows, initial_outcome, merge_counts = _request_unit_rows(
+        initial_rows, initial_outcome, merge = _request_unit_rows(
             task_text, units, call=call, window=window, cap=cap, journal=journal,
             first_ask=first_ask,
         )
     else:
-        merge_counts = None
+        merge = None
         initial_rows, initial_outcome = _request_rows(
             _prompt(task_text), call=call, window=window, cap=cap, journal=journal, budget=budget,
         )
@@ -432,6 +436,10 @@ def extract_spec_obligations(
         outcome = "seed_fallback" if truncated else initial_outcome
     else:
         obligations = _canonicalize(initial_rows, first_id=1)
+        if merge is not None:
+            # Carry the host's bindings through ID repair. Later additions saw the full spec.
+            origins = {item.id: merge.origins[row.id]
+                       for row, item in zip(initial_rows, obligations, strict=True)}
         outcome = "model"
 
     missing = _missing_clauses(obligations, clauses)
@@ -474,7 +482,7 @@ def extract_spec_obligations(
         outcome = "source_sentence_fallback"
 
     obligations = _add_existing_mentioned_paths(obligations, repo_root)
-    obligations, source_notes = _attach_sources(task_text, obligations)
+    obligations, source_notes = _attach_sources(task_text, obligations, origins=origins)
     source_missing = _missing_clauses(obligations, clauses)
     if source_missing:
         additions = _sentence_fallback(source_missing, clauses, len(obligations) + 1)
@@ -493,9 +501,9 @@ def extract_spec_obligations(
     model_extraction_succeeded = outcome in {"model", "model_coverage_repair"}
 
     extra: dict[str, object] = {}
-    if merge_counts is not None:
+    if merge is not None:
         extra["sections"] = len(units)
-        extra["merge"] = merge_counts
+        extra["merge"] = merge.counts
     if empty_answer:
         # Never read as "no requirements": the model listed none for a non-empty spec.
         extra["model_answer"] = "empty"
@@ -630,16 +638,24 @@ def _request_rows(
     return None, "seed_fallback"
 
 
+@dataclass(frozen=True)
+class _UnitMerge:
+    """Only counts reach the journal. A retained ID maps to its host offset or no proof."""
+
+    counts: dict[str, int]
+    origins: dict[str, int | None]
+
+
 def _request_unit_rows(
     spec_text: str,
-    units: Sequence[str],
+    units: Sequence[ExtractionUnit],
     *,
     call: Callable[[str, int], object],
     window: int,
     cap: int,
     journal: object,
     first_ask: int,
-) -> tuple[tuple[SpecObligation, ...] | None, str, dict[str, int]]:
+) -> tuple[tuple[SpecObligation, ...] | None, str, _UnitMerge]:
     """One ask per document section group (each with the task message), merged in order.
 
     Each ask owns its budget growth and retries. A later section can be the first to
@@ -650,7 +666,7 @@ def _request_unit_rows(
     outcomes: list[str] = []
     for index, unit in enumerate(units):
         rows, outcome = _request_rows(
-            _prompt(_sources().unit_spec(spec_text, unit)), call=call, window=window, cap=cap,
+            _prompt(_sources().unit_spec(spec_text, unit.text)), call=call, window=window, cap=cap,
             journal=journal, budget={"max_tokens": first_ask}, empty_is_answer=True,
         )
         _journal_extract_diagnostic(journal, "spec_obligations_section", section=index + 1,
@@ -658,42 +674,73 @@ def _request_unit_rows(
                                     count=0 if rows is None else len(rows))
         outcomes.append(outcome)
         per_unit.append(rows or ())
-    merged, counts = _merge_unit_rows(spec_text, per_unit)
+    merged, merge = _merge_unit_rows(spec_text, per_unit, units=units)
     if all(outcome not in {"model", TRUNCATED_OUTCOME, EMPTY_ANSWER_OUTCOME} for outcome in outcomes):
-        return None, outcomes[0] if outcomes else "seed_fallback", counts
+        return None, outcomes[0] if outcomes else "seed_fallback", merge
     if any(outcome not in {"model", EMPTY_ANSWER_OUTCOME} for outcome in outcomes):
         # A cut or failed section leaves the inventory incomplete; label it like a cut reply.
-        return merged, TRUNCATED_OUTCOME, counts
+        return merged, TRUNCATED_OUTCOME, merge
     if not merged and _sources().guards_enabled():
         # Every section answered and none stated an obligation: a failed extraction.
         _journal_extract_diagnostic(journal, "spec_obligations_empty_answer", attempt=1,
                                     retry_scheduled=False, sections=len(units))
-        return (), EMPTY_ANSWER_OUTCOME, counts
-    return merged, "model", counts
+        return (), EMPTY_ANSWER_OUTCOME, merge
+    return merged, "model", merge
 
 
 def _merge_unit_rows(
     spec_text: str,
     per_unit: Sequence[Sequence[SpecObligation]],
-) -> tuple[tuple[SpecObligation, ...], dict[str, int]]:
+    *,
+    units: Sequence[ExtractionUnit] = (),
+) -> tuple[tuple[SpecObligation, ...], _UnitMerge]:
     """Deterministic merge of per-section answers with stable, contiguous IDs."""
     region_end = _task_region_end(spec_text)
     counts = {"received": 0, "task_restatement": 0, "duplicate": 0, "near_duplicate": 0}
     kept: list[tuple[SpecObligation, int]] = []
     alias: dict[str, str] = {}
+    origins: dict[str, int | None] = {}
+    referenced: set[str] = set()
     next_id = 1
     for index, rows in enumerate(per_unit):
         local = {row.id: f"O{next_id + offset}" for offset, row in enumerate(rows)}
+        # Include forward references before considering an alias to another ask.
+        referenced.update(local[ref] for row in rows for ref in row.depends_on if ref in local)
         next_id += len(rows)
         for row in rows:
             counts["received"] += 1
             new_id = local[row.id]
-            quote = row.source.get("quote") if row.source is not None else None
-            located = validate_quote(spec_text, quote) if isinstance(quote, str) else None
+            dependencies = tuple(local[item] for item in row.depends_on if item in local)
+            raw_quote = row.source.get("quote") if row.source is not None else None
+            quote = raw_quote if isinstance(raw_quote, str) else ""
+            located = validate_quote(spec_text, quote)
+            if row.source is not None and "start" in row.source:
+                # Claimed offsets never distinguish answers, even if they happen to match.
+                row = replace(row, source={"quote": quote, "clause": row.source["clause"]})
+            document = bool(units) and located is not None and located[0] >= region_end
+            start = None
+            possible_aliases = kept
+            if document:
+                start = _sources().document_quote_start(spec_text, quote, units[index])
+                # Two missing positions do not identify the same occurrence. A
+                # repeated literal needs a verified position before it can fold.
+                if start is None and spec_text.find(quote, located[0] + 1) >= 0:
+                    possible_aliases = []
             # A word set loses negation, operator differences, case and argument order.
             # Only fold spacing differences across sections with identical evidence.
-            for existing, unit_index in kept:
-                if row.kind != existing.kind or row.source != existing.source:
+            for existing, unit_index in possible_aliases:
+                if row.kind != existing.kind:
+                    continue
+                if document:
+                    # A model's section hint cannot distinguish two answers at the
+                    # same host position. Preserve different checks and local edges.
+                    if (not existing.source or existing.source["quote"] != quote
+                            or row.check != existing.check or row.files != existing.files
+                            or row.why != existing.why or dependencies != existing.depends_on):
+                        continue
+                    if unit_index != index and (new_id in referenced or existing.id in referenced):
+                        continue
+                elif row.source != existing.source:
                     continue
                 if row.obligation == existing.obligation:
                     reason = "duplicate"
@@ -702,13 +749,25 @@ def _merge_unit_rows(
                     reason = "near_duplicate"
                 else:
                     continue
+                if units and start != origins[existing.id]:
+                    # Never collapse independent placements, or conflate an ambiguous
+                    # repeat with a verified one. An unseen restatement of a unique
+                    # quote can still fold into its identical, visible counterpart.
+                    if (located is None or spec_text.find(quote, located[0] + 1) >= 0
+                            or row.depends_on or existing.depends_on):
+                        continue
+                    if start is not None:
+                        origins[existing.id] = start
                 if unit_index != index and located is not None and located[0] < region_end:
                     reason = "task_restatement"
                 counts[reason] += 1
                 alias[new_id] = existing.id
+                if new_id in referenced:
+                    referenced.add(existing.id)
                 break
             else:
-                dependencies = tuple(local[item] for item in row.depends_on if item in local)
+                if units:
+                    origins[new_id] = start
                 kept.append((SpecObligation(
                     new_id, row.clause, row.obligation, row.check, dependencies, row.files,
                     row.source, row.why, row.kind,
@@ -725,7 +784,7 @@ def _merge_unit_rows(
             row.id, row.clause, row.obligation, row.check, tuple(dependencies), row.files,
             row.source, row.why, row.kind,
         ))
-    return tuple(result), counts
+    return tuple(result), _UnitMerge(counts, origins)
 
 
 def _salvage_rows(raw: object) -> tuple[SpecObligation, ...]:
@@ -949,12 +1008,35 @@ def _prompt(task_text: str, *, missing: Sequence[str] = ()) -> str:
 def _attach_sources(
     task_text: str,
     obligations: Sequence[SpecObligation],
+    *,
+    origins: Mapping[str, int | None] | None = None,
 ) -> tuple[tuple[SpecObligation, ...], tuple[str, ...]]:
+    region_end = _task_region_end(task_text)
     sourced: list[SpecObligation] = []
     notes: list[str] = []
     for item in obligations:
         supplied = item.source
         quote = supplied.get("quote") if supplied is not None else None
+        # Include matches crossing the task boundary. Only the original document
+        # body can validate them, never a rendered header or the model's label.
+        if (region_end < len(task_text) and isinstance(quote, str) and quote.strip()
+                and task_text.find(quote, max(0, region_end - len(quote) + 1)) >= 0):
+            # Never retry an ambiguous or unseen document quote as a task clause.
+            start = (origins[item.id] if origins is not None and item.id in origins
+                     else _sources().document_quote_start(task_text, quote))
+            if start is None or start < region_end or task_text[start:start + len(quote)] != quote:
+                notes.append(f"{item.id}: document quote was ambiguous or outside the extraction segment.")
+                sourced.append(replace(item, clause="", source=None))
+            else:
+                # The ledger strips surrounding whitespace. Narrow only after proving
+                # the original, possibly whitespace-sensitive, match.
+                start += len(quote) - len(quote.lstrip())
+                quote = quote.strip()
+                clause = clause_label_at_offset(task_text, start)
+                sourced.append(replace(item, clause=clause, source={
+                    "quote": quote, "clause": clause, "start": start, "end": start + len(quote),
+                }))
+            continue
         anchor = supplied.get("clause", item.clause) if supplied is not None else item.clause
         anchor = anchor if isinstance(anchor, str) and anchor.strip() else item.clause
         if not anchor.strip():
@@ -974,7 +1056,7 @@ def _attach_sources(
             if fallback is None and anchor != item.clause:
                 fallback = _numbered_clause_quote(task_text, item.clause)
                 fallback_anchor = item.clause or "intro"
-            if fallback is None and validate_quote(task_text, item.obligation) is not None:
+            if fallback is None and validate_quote(task_text[:region_end], item.obligation) is not None:
                 fallback = item.obligation
                 fallback_anchor = item.clause or "intro"
 
@@ -994,7 +1076,7 @@ def _attach_sources(
             _LOGGER.warning("spec obligation %s", note)
 
         source = None
-        clause = item.clause
+        clause = "" if region_end < len(task_text) and quote_source is None else item.clause
         if isinstance(quote, str) and offsets is not None and quote_source is not None:
             quote_clause = quote_source["clause"]
             # A document quote is labelled by its section; the model cannot know that label.

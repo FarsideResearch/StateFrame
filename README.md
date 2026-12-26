@@ -211,6 +211,8 @@ For coding tasks with multiple requirements and pytest, StateFrame can ask the c
 
 The default hosted profile also gives requirement extraction and witness authoring selected text from the documents the task names and the top-level README. For example, naming `docs/limits.md` puts it ahead of the README in the reading budget. The run journal records which files fit. Review can miss a rule even when the document was included.
 
+If the same rule appears under both Imports and Exports, a check of Imports alone can leave Exports untested. StateFrame tracks the two sources separately when it can locate both. The model can see the sentence once with both locations.
+
 The hosted profile limits when ordinary witness files start on each revision. It can reuse results for unaffected files. Public test rechecks and individually selected test nodes run separately. To turn off witness authoring, set `spec_witnesses = false` under `[checks]` in your user configuration. See the [running guide](docs/guide/running.md#common-flags) for document, call and execution limits.
 
 When a generated check fails, the hosted profile can show the failing line, the check source and the result together. It selects one check the reviewer found consistent and keeps it in view across requests while it still fails. The reviewer can miss mistakes, so compare a failure with the original requirement before changing the implementation. At the end, the run summary lists generated checks that still fail or were not run on the delivered files.

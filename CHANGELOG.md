@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.56 (2026-12-26)
+
+- **Repeated requirements keep their separate sources.** When two parts of a specification used the same sentence, StateFrame could merge the requirements and treat one result as satisfying both. The hosted profile now keeps separately located copies distinct. If a quote could come from several places, it leaves the match open.
+
 ## 0.12.55 (2026-12-26)
 
 - **Partial results respect pinned check inputs.** A run could refuse a submission because it changed a file used by a visible pytest check, then apply the same change when the run hit its limit. StateFrame now keeps that change for review and explains why in `summary.json`. A mutation write grant alone does not make a pinned input editable.
