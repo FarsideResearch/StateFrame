@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -106,10 +107,21 @@ _TRUNCATION_NOTE = re.compile(r"\[truncated: showing \d+ of \d+ bytes\]\n?\Z")
 # --- extraction ------------------------------------------------------------
 
 @dataclass(frozen=True, slots=True)
+class Placement:
+    """A distinct enclosing sentence in the assembled spec, before display grouping."""
+
+    start: int
+    end: int
+    in_document: bool
+    part: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class Item:
     quote: str
     start: int
     in_document: bool
+    placements: tuple[Placement, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +138,8 @@ class Extraction:
     items: tuple[Item, ...]
     unquoted: int
     gaps: tuple[str, ...]
+    parts: tuple[tuple[int, int, str], ...] = ()
+    ambiguous: int = 0
 
 
 def _escaped_quote(text: str) -> str:
@@ -242,10 +256,13 @@ def _locations(spec_text: str, spans: _Spans, source: object) -> list[tuple[int,
     if not isinstance(quote, str) or not quote.strip():
         return []
     recorded = source.get("start")
-    if type(recorded) is int and recorded >= 0 and spec_text[recorded:recorded + len(quote)] == quote:
-        region = _region(spans, recorded, recorded + len(quote))
-        if region is not None:
-            return [(recorded, recorded + len(quote), *region)]
+    if type(recorded) is int and recorded >= 0:
+        end = recorded + len(quote)
+        supplied = source.get("end", end)
+        if type(supplied) is int and supplied == end and spec_text[recorded:end] == quote:
+            region = _region(spans, recorded, end)
+            if region is not None:
+                return [(recorded, end, *region)]
     for tolerant in (False, True):
         placed = [(start, end, *region) for start, end in _occurrences(spec_text, quote, tolerant=tolerant)
                   if (region := _region(spans, start, end)) is not None]
@@ -352,23 +369,37 @@ def _row_source(row: object) -> object:
 
 def extraction(spec_text: str, rows: Sequence[object]) -> Extraction:
     spans = _spans(spec_text)
-    items: list[Item] = []
-    seen: set[str] = set()
+    starts = [part[0] for part in spans.parts]
+    first: dict[str, tuple[int, bool]] = {}
+    placed: dict[str, dict[int, Placement]] = {}
+    covered: set[int] = set()
+    ambiguous = 0
     unquoted = 0
     for row in rows:
         shown = _shown_spans(spec_text, spans, _row_source(row))
         if not shown:
             unquoted += 1
             continue
+        # Search can find several sentences for a single fragment. Keep showing
+        # the alternatives, but do not assign an extraction to every candidate.
+        if len(shown) > 1:
+            ambiguous += 1
         for start, end, in_document in shown:
             text = spec_text[start:end]
-            if text in seen:
+            first.setdefault(text, (start, in_document))
+            if len(shown) > 1:
                 continue
-            seen.add(text)
-            items.append(Item(text, start, in_document))
-    gaps = tuple(label for start, stop, label in spans.parts
-                 if not any(start <= item.start < stop for item in items))
-    return Extraction(tuple(items), unquoted, gaps)
+            index = bisect_right(starts, start) - 1
+            part = index if index >= 0 and end <= spans.parts[index][1] else None
+            if part is not None:
+                covered.add(part)
+            placed.setdefault(text, {})[start] = Placement(start, end, in_document, part)
+    items: list[Item] = []
+    for text, (start, in_document) in first.items():
+        matches = tuple(placed.get(text, {}).values())
+        items.append(Item(text, start, in_document or any(p.in_document for p in matches), matches))
+    gaps = tuple(label for index, (_, _, label) in enumerate(spans.parts) if index not in covered)
+    return Extraction(tuple(items), unquoted, gaps, spans.parts, ambiguous)
 
 
 # --- rendering -------------------------------------------------------------
@@ -389,11 +420,39 @@ def _item_line(number: int, quote: str) -> str:
     return f"- T{number}: {_escaped_quote(quote)}{suffix}"
 
 
-def _gap_line(gaps: Sequence[str]) -> str:
+def _gap_line(gaps: Sequence[str], *, ambiguous: bool = False) -> str:
     shown = list(gaps[:MAX_GAP_LABELS])
     rest = len(gaps) - len(shown)
     tail = f"; and {_plural(rest, 'more part', 'more parts')}" if rest else ""
-    return GAP_PREFIX + "; ".join(shown) + tail + "."
+    prefix = "Check these parts without a confirmed source match: " if ambiguous else GAP_PREFIX
+    return prefix + "; ".join(shown) + tail + "."
+
+
+def _source_offsets(item: Item) -> dict[int | None, int] | None:
+    """One position per owner when the sentence has several independent contexts."""
+    if len(item.placements) < 2:
+        return None
+    owners: dict[int | None, int] = {}
+    for match in item.placements:
+        owners.setdefault(match.part, match.start)
+    return owners if len(owners) > 1 else None
+
+
+def _sources(number: int, item: Item, found: Extraction) -> str | None:
+    """Show independent contexts, not a second copy of a sentence or a claim of completion."""
+    owners = _source_offsets(item)
+    if owners is None:
+        return None
+    labels = []
+    for index, offset in list(owners.items())[:3]:
+        if index is None:
+            labels.append(f"source at character {offset}")
+        else:
+            label = found.parts[index][2]
+            labels.append(f"{_escaped_quote(label)} at character {offset}")
+    rest = len(owners) - len(labels)
+    suffix = f" (+{rest} more)" if rest else ""
+    return f"  T{number} occurs in " + ", ".join(labels) + suffix
 
 
 def item_lines(found: Extraction) -> list[str]:
@@ -410,7 +469,7 @@ def item_lines(found: Extraction) -> list[str]:
     return lines
 
 
-def render(found: Extraction, *, limit: int | None = None) -> str:
+def render(found: Extraction, *, limit: int | None = None, show_sources: bool = True) -> str:
     """The block showing at most ``limit`` items (None: as many as the caps allow)."""
     unquoted_line = (
         f"{_plural(found.unquoted, 'extracted item has', 'extracted items have')} no verbatim "
@@ -429,7 +488,21 @@ def render(found: Extraction, *, limit: int | None = None) -> str:
         lines = lines[:max(1, limit)]
     shown = found.items[:len(lines)]
     header = DOCUMENT_HEADER if any(item.in_document for item in shown) else TASK_HEADER
-    body = [header, *lines]
+    body = [header]
+    omitted_sources = 0
+    remaining = MAX_ITEM_BYTES - sum(len(line.encode("utf-8")) + 1 for line in lines)
+    for number, (line, item) in enumerate(zip(lines, shown, strict=True), start=1):
+        body.append(line)
+        locations = _sources(number, item, found) if show_sources else None
+        if locations:
+            size = len(locations.encode("utf-8")) + 1
+            if size <= remaining:
+                body.append(locations)
+                remaining -= size
+            else:
+                omitted_sources += 1
+    if omitted_sources:
+        body.append(f"Repeated sentences with source locations omitted for space: {omitted_sources}.")
     hidden = len(found.items) - len(lines)
     if hidden:
         body.append(
@@ -438,8 +511,11 @@ def render(found: Extraction, *, limit: int | None = None) -> str:
         )
     if unquoted_line is not None:
         body.append(unquoted_line)
+    if found.ambiguous:
+        body.append(f"Source placement is ambiguous for {found.ambiguous} extracted "
+                    f"{'item' if found.ambiguous == 1 else 'items'}. Check the alternatives against the original text.")
     if found.gaps:
-        body.append(_gap_line(found.gaps))
+        body.append(_gap_line(found.gaps, ambiguous=bool(found.ambiguous)))
     body.append(ACCOUNTING_LINE)
     return _wrap(body)
 
@@ -571,6 +647,7 @@ def product_changed(runtime: object) -> bool:
 
 Rung = tuple[object, ...]
 NONE_RUNG: Rung = ("none",)
+SOURCE_LIST = "list_with_sources"
 
 
 def _spec_state(runtime: object) -> tuple[str, Sequence[object]] | None:
@@ -605,9 +682,9 @@ class Plan:
             return self.text
         if kind == "note" and self.found is not None:
             return not_shown(self.found)
-        if kind == "list" and self.found is not None:
+        if kind in ("list", SOURCE_LIST) and self.found is not None:
             limit = rung[1] if type(rung[1]) is int else None
-            block = render(self.found, limit=limit)
+            block = render(self.found, limit=limit, show_sources=kind == SOURCE_LIST)
             if rung[2] is True and self.carry is not None:
                 block += "\n" + self.carry
             return block
@@ -633,6 +710,9 @@ def plan(runtime: object) -> Plan:
         carry = render_carry(carry_value) if carry_value is not None else None
         count = len(item_lines(found))
         rungs: list[Rung] = []
+        # Locations get one attempt. Shed them before the plain list or its carry.
+        if any(_source_offsets(item) for item in found.items[:count]):
+            rungs.append((SOURCE_LIST, None, carry is not None))
         if carry is not None:
             rungs.append(("list", None, True))
         rungs.append(("list", None, False))
@@ -682,6 +762,7 @@ __all__ = [
     "REASONING_LABEL",
     "REPLY_CUT_LABEL",
     "REPLY_LABEL",
+    "SOURCE_LIST",
     "STAGE_ATTR",
     "STAGE_PENDING",
     "TASK_HEADER",

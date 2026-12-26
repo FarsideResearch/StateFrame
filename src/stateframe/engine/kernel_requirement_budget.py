@@ -20,7 +20,7 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import TypeVar
 
-from kernel_requirement_accounting import NONE_RUNG, Plan, Rung, plan
+from kernel_requirement_accounting import NONE_RUNG, SOURCE_LIST, Plan, Rung, plan
 
 FIT_ATTR = "_requirement_accounting_fit"
 _T = TypeVar("_T")
@@ -161,9 +161,9 @@ def shows_block(current: Plan, index: int) -> bool:
 
 
 def next_index(current: Plan, index: int, pressure: AccountingPressure | None) -> int:
-    """The next form to try: the largest that can fit the estimated excess, else the next."""
+    """Always try the plain list before using pressure estimates to skip smaller forms."""
     last = len(current.rungs) - 1
-    if pressure is None or pressure.excess_chars is None:
+    if pressure is None or pressure.excess_chars is None or current.rungs[index][0] == SOURCE_LIST:
         return min(index + 1, last)
     size = len(current.render(current.rungs[index]) or "")
     allowed = size - pressure.excess_chars
