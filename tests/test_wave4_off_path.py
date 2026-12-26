@@ -8,6 +8,7 @@ import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 from textwrap import dedent
 from threading import Barrier, Event
@@ -45,6 +46,8 @@ HISTORICAL_REVISION = "b34f7b667159e6562a774579c65986617b084b41"
 # release advances independently with each release cut.
 _STARTUP_09_RELEASE = "e7cdad75869097bab22e6c9e38afdf5a63bfe783"
 _STARTUP_10_RELEASE = "66c84dee42171992e47d9ad9810ea5e96d8bc530"
+_STARTUP_53_RELEASE = "24febe3bbd8f654584f9e2e5058b45597e10500e"
+_STARTUP_54_RELEASE = "bb944536076c2210b108eb1d6f94516d48f08ff4"
 MODULE_CAPTURE = dedent("""\
     import sys
 
@@ -299,13 +302,46 @@ _HISTORICAL_PROFILE_FOLLOWON_DELTA = {
         "missing": ["stateframe.engine.kernel_jit_clauses"],
     },
 }
-# .41 receipt and checkpoint speed changes preserve the immediate parent's startup census.
 # 0.12.54 adds the check for files a test run writes and the runner for async checks.
-_CURRENT_STARTUP_DELTA = {
+_V54_STARTUP_DELTA = {
     "CLI": {"added": ["stateframe.check_writes"], "missing": []},
     "engine": {"added": ["kernel_coroutine_checks"], "missing": []},
 }
 _STARTUP_TASK = "Inspect sample.py."
+
+
+def _startup_revisions(adjacent):
+    """Keep the signed .53/.54 boundary when the adjacent pin advances. Run each tree once."""
+    revisions = {"frozen-53": _STARTUP_53_RELEASE, "frozen-54": _STARTUP_54_RELEASE}
+    if adjacent != _STARTUP_54_RELEASE:
+        revisions["adjacent"] = adjacent
+    return revisions
+
+
+def _recent_trees(tmp_path_factory):
+    trees = {name: pinned_tree(revision, tmp_path_factory)
+             for name, revision in _startup_revisions(ADJACENT_RELEASE).items()}
+    trees["current"] = ROOT
+    return trees
+
+
+def _recent_startup_deltas(trees):
+    return {pair: _V54_STARTUP_DELTA if pair == ("frozen-53", "frozen-54") else {}
+            for pair in pairwise(trees)}
+
+
+def test_startup_additions_stay_at_the_signed_54_boundary():
+    pinned = _startup_revisions(_STARTUP_54_RELEASE)
+    assert list(pinned.values()) == [_STARTUP_53_RELEASE, _STARTUP_54_RELEASE]
+    expected = {("frozen-53", "frozen-54"): _V54_STARTUP_DELTA}
+    assert _recent_startup_deltas((*pinned, "current")) == {
+        **expected, ("frozen-54", "current"): {},
+    }
+    later = _startup_revisions("later-release")
+    assert list(later.values()) == [*pinned.values(), "later-release"]
+    assert _recent_startup_deltas((*later, "current")) == {
+        **expected, ("frozen-54", "adjacent"): {}, ("adjacent", "current"): {},
+    }
 
 
 def _module_delta(earlier, later):
@@ -356,26 +392,21 @@ def test_disabled_cli_startup_module_set_matches_release(
     historical = pinned_tree(HISTORICAL_REVISION, tmp_path_factory)
     frozen09 = pinned_tree(_STARTUP_09_RELEASE, tmp_path_factory)
     frozen10 = pinned_tree(_STARTUP_10_RELEASE, tmp_path_factory)
-    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    recent = _recent_trees(tmp_path_factory)
     shared = write_shared_profile(historical, tmp_path / "startup-shared-profile.json",
-                                  release_tree, frozen09, frozen10, adjacent, ROOT)
+                                  release_tree, frozen09, frozen10, *recent.values())
     inventories = {}
     wires = {}
     failures = {}
-    for name, tree, value, profile in (
+    pilots = {"public": release_tree, "frozen-09": frozen09, "frozen-10": frozen10, **recent}
+    cases = [
         ("historical", historical, mode, historical / PROFILE),
         ("historical-shared", historical, mode, shared),
-        ("public", release_tree, mode, shared),
-        ("public-enabled", release_tree, "on", shared),
-        ("frozen-09", frozen09, mode, shared),
-        ("frozen-09-enabled", frozen09, "on", shared),
-        ("frozen-10", frozen10, mode, shared),
-        ("frozen-10-enabled", frozen10, "on", shared),
-        ("adjacent", adjacent, mode, shared),
-        ("adjacent-enabled", adjacent, "on", shared),
-        ("current", ROOT, mode, shared),
-        ("current-enabled", ROOT, "on", shared),
-    ):
+    ]
+    for name, tree in pilots.items():
+        cases.append((name, tree, mode, shared))
+        cases.append((f"{name}-enabled", tree, "on", shared))
+    for name, tree, value, profile in cases:
         try:
             inventories[name], wires[name] = _startup_inventory(
                 tree, name, value, profile, historical, scripted_startup, startup_script, tmp_path,
@@ -391,14 +422,12 @@ def test_disabled_cli_startup_module_set_matches_release(
         ("public-enabled", "frozen-09-enabled"): _V09_STARTUP_DELTA,
         ("frozen-09", "frozen-10"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
         ("frozen-09-enabled", "frozen-10-enabled"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
-        ("adjacent", "current"): _CURRENT_STARTUP_DELTA,
-        ("adjacent-enabled", "current-enabled"): _CURRENT_STARTUP_DELTA,
-        ("public", "public-enabled"): _WAVE4_ENABLED_DELTA,
-        ("frozen-09", "frozen-09-enabled"): _WAVE4_ENABLED_DELTA,
-        ("frozen-10", "frozen-10-enabled"): _WAVE4_ENABLED_DELTA,
-        ("adjacent", "adjacent-enabled"): _WAVE4_ENABLED_DELTA,
-        ("current", "current-enabled"): _WAVE4_ENABLED_DELTA,
     }
+    for (first, second), expected in _recent_startup_deltas(recent).items():
+        pairs[first, second] = expected
+        pairs[f"{first}-enabled", f"{second}-enabled"] = expected
+    for name in pilots:
+        pairs[name, f"{name}-enabled"] = _WAVE4_ENABLED_DELTA
     comparisons = {f"{a}/{b}": _module_delta(inventories[a], inventories[b]) for a, b in pairs}
     comparisons["historical/current"] = _module_delta(inventories["historical"], inventories["current"])
     (tmp_path / "startup-inventory.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
@@ -407,14 +436,14 @@ def test_disabled_cli_startup_module_set_matches_release(
     }, json.dumps(comparisons, indent=2)
 
     _assert_wire_equal(wires["historical"], wires["historical-shared"], step="historical original/shared profile")
-    for name in ("public", "frozen-09", "frozen-10", "adjacent", "current"):
+    for name in pilots:
         _assert_wire_equal(wires[name], wires[f"{name}-enabled"], step=f"{name} disabled/enabled startup")
     projected = [expected_current_request(body, _STARTUP_TASK) for body in wires["public"]]
     assert projected != wires["public"]
     _assert_wire_equal(projected, wires["frozen-09"], step="signed public .8/frozen .9 startup")
     _assert_wire_equal(wires["frozen-09"], wires["frozen-10"], step="frozen .9/frozen .10 startup")
-    _assert_wire_equal(wires["frozen-10"], wires["adjacent"], step="frozen .10/signed adjacent startup")
-    _assert_wire_equal(wires["adjacent"], wires["current"], step="signed adjacent/current startup")
+    for first, second in pairwise(("frozen-10", *recent)):
+        _assert_wire_equal(wires[first], wires[second], step=f"{first}/{second} shared profile startup")
 
 
 @pytest.mark.host_sandbox
@@ -424,27 +453,28 @@ def test_disabled_cli_startup_module_set_with_release_profile(
 ):
     frozen09 = pinned_tree(_STARTUP_09_RELEASE, tmp_path_factory)
     frozen10 = pinned_tree(_STARTUP_10_RELEASE, tmp_path_factory)
-    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    recent = _recent_trees(tmp_path_factory)
     # Since 0.12.53 no release calls a passing result for the current files stale.
     truthful = without_stale_notice(frozen10, tmp_path / "frozen-10-truthful-tree")
     inventories = {}
     wires = {}
     for name, tree in (("release", release_tree), ("frozen-09", frozen09), ("frozen-10", frozen10),
-                       ("truthful", truthful), ("adjacent", adjacent), ("current", ROOT)):
+                       ("truthful", truthful), *recent.items()):
         inventories[name], wires[name] = _startup_inventory(
             tree, name, mode, None, release_tree, scripted_startup, startup_script, tmp_path,
         )
     assert _module_delta(inventories["release"], inventories["frozen-09"]) == _V09_STARTUP_DELTA
     assert _module_delta(inventories["frozen-09"], inventories["frozen-10"]) == _FOLLOWON_STARTUP_DELTA
-    assert _module_delta(inventories["adjacent"], inventories["current"]) == _CURRENT_STARTUP_DELTA
+    for (first, second), expected in _recent_startup_deltas(recent).items():
+        assert _module_delta(inventories[first], inventories[second]) == expected, (first, second)
     projected = [expected_current_request(body, _STARTUP_TASK, allow_check_receipt_prefix=True)
                  for body in wires["release"]]
     assert projected != wires["release"]
     _assert_wire_equal(projected, wires["frozen-09"], step="release profile signed .8/frozen .9 startup")
     _assert_wire_equal(wires["frozen-09"], wires["frozen-10"], step="release profile frozen .9/frozen .10 startup")
     assert notices_left_out(truthful) and wires["truthful"] != wires["frozen-10"]
-    _assert_wire_equal(wires["truthful"], wires["adjacent"], step="release profile frozen .10/signed adjacent startup")
-    _assert_wire_equal(wires["adjacent"], wires["current"], step="release profile signed adjacent/current startup")
+    for first, second in pairwise(("truthful", *recent)):
+        _assert_wire_equal(wires[first], wires[second], step=f"{first}/{second} release profile startup")
 
 
 def test_release_profile_notice_projection_keeps_receipt_and_tail_bytes():

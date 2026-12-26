@@ -314,13 +314,18 @@ assert mode() == 'off'
     )
 
 
+WITNESS_RUNNER_CODE = {"engine/kernel_witness_execution.py": ("_execute_selector", "_execute_file",
+                                                                "_execute_atom_node")}
+
+
 @pytest.mark.host_sandbox
-def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
+def test_switch_off_matches_tree_with_witness_execution_disabled(tmp_path, tmp_path_factory):
+    """Off, a generated check is written but never run, and no request shows the difference."""
     from dataclasses import replace
 
     import enginecheck
+    from tools.feature_removed import removed_calls, tree_without
     from tools.pinned_tree import pinned_tree
-    from tools.release_wire_allowances import RELEASE_PIN
 
     requirement = "Return the public result as 2."
     scenario = enginecheck.Scenario(
@@ -352,64 +357,40 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
         cli_args=("--no-run-environment", "--apply-changes"),
         max_turns=6,
     )
-    base = pinned_tree(RELEASE_PIN, tmp_path_factory)
-    profile = json.loads((enginecheck.ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    # The final-wire carrier now delivers these independent notices
-    # (d635ec40 and ecfba4c5).
-    profile["switches"].update({
-        "STATEFRAME_REFUSAL_COMPACT": "off",
-        "STATEFRAME_DETREASON_FRONT_DOOR": "off",
-        "STATEFRAME_DETREASON_SUFFICIENCY": "off",
-        # Match the historical edit preflight on both engines.
-        "STATEFRAME_DETREASON_PREMORTEM": "off",
-        "STATEFRAME_DETREASON_WORLD_MODEL": "off",
-    })
-    profile_path = tmp_path / "profile.json"
-    profile_path.write_text(json.dumps(profile))
-    execution_off = replace(scenario, switches={
-        **scenario.switches,
-        "STATEFRAME_WITNESS_EXECUTION": "off",
-        # Either switch overrides the explicit execution setting.
-        "STATEFRAME_DECOMP_ATOMS": "off",
-        "STATEFRAME_WITNESS_DECOUPLED": "off",
-        "STATEFRAME_DONE_DEFERRAL": "off",
-        "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
-        "STATEFRAME_REQUIRED_TEST_LEDGER": "off",
-        "STATEFRAME_VISIBLE_NO_BREAK": "off",
-    })
-    # The signed engine predates task acceptance. This fixture has a public check,
-    # so the preview keeps the shipped setting and the signed arm omits that key.
-    signed_profile_path = tmp_path / "signed-profile.json"
-    del profile["switches"]["STATEFRAME_TASK_ACCEPTANCE"]
-    signed_profile_path.write_text(json.dumps(profile))
-    signed = replace(execution_off, cli_args=(*execution_off.cli_args, "--profile", str(signed_profile_path)))
-    preview = replace(execution_off, cli_args=(*execution_off.cli_args, "--profile", str(profile_path)))
-    with ThreadPoolExecutor(max_workers=2) as runs:
-        base_run = runs.submit(enginecheck.run, signed, tmp_path / "base", source_root=base)
-        off_run = runs.submit(enginecheck.run, preview, tmp_path / "candidate")
-        baseline, candidate = base_run.result(), off_run.result()
+    removed = tree_without(WITNESS_RUNNER_CODE, tmp_path / "without-execution")
 
-    assert len(baseline.requests) == len(candidate.requests) == 5
-    assert candidate.requests == baseline.requests
-    shared_diff = (baseline.run_dir / "final.diff").read_bytes()
-    assert (candidate.run_dir / "final.diff").read_bytes() == shared_diff
-    for artifact in ("response", "witness-author"):
-        baseline_wire, candidate_wire = (
-            sorted((trace.run_dir / "wire").glob(f"*.{artifact}.json"))
-            for trace in (baseline, candidate)
-        )
-        count = len(baseline.requests) if artifact == "response" else 1
-        assert len(baseline_wire) == len(candidate_wire) == count
-        assert [(path.name, path.read_bytes()) for path in candidate_wire] == [
-            (path.name, path.read_bytes()) for path in baseline_wire
-        ]
-    for trace in (baseline, candidate):
+    def run(label: str, mode: str, source_root=None) -> enginecheck.Trace:
+        chosen = replace(scenario, switches={
+            **scenario.switches, "STATEFRAME_WITNESS_EXECUTION": mode,
+            # Each of these turns execution on by itself.
+            "STATEFRAME_DECOMP_ATOMS": "off", "STATEFRAME_WITNESS_DECOUPLED": "off",
+        })
+        return enginecheck.run(chosen, tmp_path / label, source_root=source_root or enginecheck.ROOT)
+
+    published = pinned_tree("bb944536076c2210b108eb1d6f94516d48f08ff4", tmp_path_factory)
+    arms = (("off", "off"), ("removed", "off", removed), ("published", "off", published))
+    with ThreadPoolExecutor(max_workers=2) as runs:
+        off, without, release = runs.map(lambda arm: run(*arm), arms)
+    assert removed_calls(removed) == []
+    assert len(off.requests) == 5
+    assert without.requests == release.requests == off.requests
+    diff = (off.run_dir / "final.diff").read_bytes()
+    assert (without.run_dir / "final.diff").read_bytes() == (release.run_dir / "final.diff").read_bytes() == diff
+    for artifact, count in (("response", 5), ("witness-author", 1)):
+        written = [[(path.name, path.read_bytes())
+                    for path in sorted((trace.run_dir / "wire").glob(f"*.{artifact}.json"))]
+                   for trace in (off, without, release)]
+        assert len(written[0]) == count and written[0] == written[1] == written[2]
+    for trace in (off, without, release):
         assert trace.exit_code == 0, trace.output
         assert not any(event["kind"] == "witness_executed" for event in trace.events)
-        summary = json.loads((trace.run_dir / "summary.json").read_bytes())
-        assert summary["engine_result"] == "SUBMITTED"
+        assert json.loads((trace.run_dir / "summary.json").read_bytes())["engine_result"] == "SUBMITTED"
+        assert b"-    return 1\n+    return 2\n" in (trace.run_dir / "final.diff").read_bytes()
         assert (trace.repo / "counter.py").read_bytes() == b"def result():\n    return 2\n"
         assert runpy.run_path(str(trace.repo / "counter.py"))["result"]() == 2
         assert (trace.repo / "tests/test_public.py").read_bytes() == scenario.files["tests/test_public.py"]
         assert not list((trace.repo / "tests/_witness").glob("test_*.py"))
-    assert b"-    return 1\n+    return 2\n" in shared_diff
+    # With the switch on, the same run does reach the removed code.
+    with pytest.raises(enginecheck.HarnessError, match="removed from this tree: kernel_witness_execution.py"):
+        run("removed-on", "on", removed)
+    assert removed_calls(removed)

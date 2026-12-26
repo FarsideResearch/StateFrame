@@ -49,10 +49,10 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.53"
-_OFF_RELEASE_COMMIT = "24febe3bbd8f654584f9e2e5058b45597e10500e"  # StateFrame 0.12.53
+_OFF_RELEASE_VERSION = "0.12.54"
+_OFF_RELEASE_COMMIT = "bb944536076c2210b108eb1d6f94516d48f08ff4"  # StateFrame 0.12.54
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_24febe3b"
+_OFF_WIRE_FIXTURE = "off_wire_main_bb944536"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
@@ -1462,6 +1462,104 @@ def test_repo_context_reuses_readonly_content_addressed_snapshot(tmp_path, monke
     assert (changed_root / "pkg/run.sh").read_text() == "#!/bin/sh\nexit 1\n"
     assert (changed_root / "pkg/run.sh").stat().st_ino != first_shared.stat().st_ino
     assert stat.S_IMODE((changed_root / "pkg/run.sh").stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o077], ids=["umask-022", "umask-077"])
+def test_unit_overlay_preserves_snapshot_read_modes_across_umasks(tmp_path, monkeypatch, mask):
+    from types import SimpleNamespace
+
+    import stateframe._child as child
+    from stateframe.engine.kernel_unit_policy import _check_ignored, _manifest_digest
+    from stateframe.parallel_host import ParallelSupervisor
+
+    monkeypatch.setitem(child.HOST_STATE, "repo_context", None)
+    _, _, _, _, _, parent_run = _unit_fixture(tmp_path, executable_helper=False)
+    parent = parent_run / "parent"
+    (parent / "pkg").chmod(0o750)
+    (parent / "tests").chmod(0o755)
+    (parent / "pkg/run.sh").chmod(0o600)
+    (parent / "pkg/a.py").chmod(0o750)
+    frozen = _snapshot(parent, tmp_path / "private" / "parallel" / "call", 5)
+    root = tmp_path / "sandbox"
+
+    class Engine:
+        @staticmethod
+        def _materialize_public_tests(root, fileset, row):
+            (root / "tests").mkdir()
+            (root / "tests/test_a.py").write_text("assert True\n")
+            return ("tests/test_a.py",)
+
+    engine = Engine()
+    install_repo_context(
+        engine, parent, shared_snapshot=frozen.root,
+        snapshot_manifest_digest=frozen.snapshot_manifest_digest,
+        source_manifest_digest=frozen.manifest_digest,
+        excluded_paths=("pkg/a.py", "pkg/new.py", "tests/test_a.py"),
+    )
+    previous = os.umask(mask)
+    try:
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg/a.py").write_text("VALUE = 2\n")
+        assert engine._materialize_public_tests(root, {}, {}) == ("tests/test_a.py",)
+    finally:
+        os.umask(previous)
+    assert (root / "pkg/a.py").read_text() == "VALUE = 2\n"
+    assert stat.S_IMODE((root / "pkg/a.py").stat().st_mode) == 0o750
+    assert stat.S_IMODE((root / "tests/test_a.py").stat().st_mode) == 0o644
+    assert stat.S_IMODE((root / "pkg/run.sh").stat().st_mode) == 0o600
+    assert not (root / "pkg/new.py").exists()
+    assert stat.S_IMODE((frozen.root / "pkg/a.py").stat().st_mode) == 0o444
+    # The parent verifies the whole tree, including the modes of both directories.
+    checked = scan(root, exclude=_check_ignored)
+    receipt = SimpleNamespace(product_manifest_modes={k: v.mode for k, v in checked.items()},
+                              product_manifest_digest=_manifest_digest(checked))
+    (parent / "pkg/a.py").write_text("VALUE = 2\n")
+    (parent / "tests/test_a.py").chmod(0o644)
+    (parent / "tests/test_a.py").write_text("assert True\n")
+    joined = scan(parent, exclude=_check_ignored)
+    assert ParallelSupervisor._matches_checked_candidate_modes(
+        receipt, joined, {"pkg/a.py": b"VALUE = 2\n"})
+
+
+def test_unit_overlay_rejects_redirected_directory_without_declared_files(tmp_path):
+    from stateframe.parallel_worker import SnapshotManifest, set_overlay_modes
+
+    root = tmp_path / "unit"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    other.chmod(0o700)
+    (root / "pkg").symlink_to(other, target_is_directory=True)
+    manifest = SnapshotManifest("d", "s", {}, {}, {"pkg": 0o755})
+    with pytest.raises(WorkerPreparationError, match="subframe directory mode"):
+        set_overlay_modes(root, manifest, frozenset())
+    assert stat.S_IMODE(other.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory-link", "hardlink"])
+def test_unit_overlay_never_changes_a_linked_file(tmp_path, kind):
+    from stateframe.parallel_worker import SnapshotManifest, set_overlay_modes
+
+    root = tmp_path / "private"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    target = other / "example.py"
+    target.write_text("VALUE = 1\n")
+    target.chmod(0o600)
+    if kind == "directory-link":
+        (root / "pkg").symlink_to(other, target_is_directory=True)
+    else:
+        (root / "pkg").mkdir()
+        path = root / "pkg/example.py"
+        if kind == "hardlink":
+            path.hardlink_to(target)
+        else:
+            path.symlink_to(target)
+    manifest = SnapshotManifest("d", "s", {"pkg/example.py": 0o644}, {}, {})
+    with pytest.raises(WorkerPreparationError, match="subframe overlay"):
+        set_overlay_modes(root, manifest, frozenset(manifest.files))
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
 def test_prepare_worker_carries_the_recorded_slot_pool_in_operator_order(tmp_path):

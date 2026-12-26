@@ -6361,51 +6361,9 @@ def _discover_test_targets(root: pathlib.Path, needle: str) -> list[str]:
 
 
 def _nearest_pytest_config_args(root, targets) -> list[str]:
-    """Return ["-c", cfg, "--rootdir", dir] for the nearest project pytest config of the targets.
+    from kernel_required_tests import nearest_pytest_config_args
 
-    Real repositories keep pytest config in a subproject (e.g. backend/pytest.ini sets
-    pythonpath); running from the repo root without it makes conftest imports fail
-    (pytest exit 4). 10-03: every sample project bug-replay check died this way. This mirrors
-    `cd backend && pytest`: walk up from each target to `root`, first config wins.
-    Returns [] when the repo root already has a config, targets disagree, or none found.
-    """
-    root = pathlib.Path(root).resolve()
-
-    def _has_pytest_config(directory: pathlib.Path) -> pathlib.Path | None:
-        ini = directory / "pytest.ini"
-        if ini.is_file():
-            return ini
-        pyproject = directory / "pyproject.toml"
-        try:
-            if pyproject.is_file() and "[tool.pytest.ini_options]" in pyproject.read_text(
-                    encoding="utf-8", errors="replace"):
-                return pyproject
-        except OSError:
-            return None
-        return None
-
-    if _has_pytest_config(root) is not None:
-        return []
-    found: set[pathlib.Path] = set()
-    for target in targets or ():
-        rel = str(target).split("::", 1)[0]
-        if not rel:
-            continue
-        current = (root / rel).resolve().parent
-        try:
-            current.relative_to(root)
-        except ValueError:
-            continue
-        while current != root:
-            config = _has_pytest_config(current)
-            if config is not None:
-                found.add(config)
-                break
-            current = current.parent
-    if len(found) != 1:
-        return []
-    config = found.pop()
-    return ["-c", str(config), "--rootdir", str(config.parent)]
+    return nearest_pytest_config_args(root, targets)
 
 
 def _classify_runner_failure(blob: str, fn: str = "", rel_hint: str | None = None) -> str:

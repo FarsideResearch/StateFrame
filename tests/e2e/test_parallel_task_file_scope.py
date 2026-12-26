@@ -1,7 +1,6 @@
 """Task file scope stays intact through parallel projection and host delivery."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,9 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from _stateframe_home import isolated_stateframe_home
 from barrier_endpoint import BarrierEndpoint
 from stateframe import cli, runner
+from engine_run import run_monitored
 from stateframe.scripted_endpoint import Script, serve
+from tools.compare_mutation_off_requests import write_launcher
+from tools.feature_removed import ROOT, tree_without
+from tools.pinned_tree import pinned_tree
 
 
 pytestmark = pytest.mark.host_sandbox
@@ -103,45 +107,68 @@ def test_scoped_parallel_cli_submits_only_the_target(
         "def target_value():\n    return 2\n")
 
 
-def test_unscoped_cli_request_bytes_match_0_8_23_base(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+# Every run looks for a scope, so the copy keeps that call and never finds one.
+NO_TASK_SCOPE = {"task_row.py": {"_parse_task_scope": "_ParsedTaskScope(None)"}}
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["unscoped", "scoped-control"])
+def test_unscoped_cli_request_bytes_match_tree_with_scopes_disabled(
+        tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, scoped: bool,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare complete request bytes with and without task scope parsing."""
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "README.md").write_text("A small unscoped task input.\n", encoding="utf-8")
-    run_dir = tmp_path / "run"
-    for name in tuple(os.environ):
-        if name.startswith("STATEFRAME_"):
-            monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "stateframe-home"))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("PYTHONHASHSEED", "0")
-    _pin_run_identity(monkeypatch)
-    script = Script({"steps": [
-        {"tool": "read", "arguments": {"path": "README.md"}},
-        {"tool": "done", "arguments": {"summary": "Read the task input."}},
-    ]})
-    server = serve(script)
-    try:
-        exit_code = cli.main([
-            "run", "--repo", str(repo), "--task", "Inspect README.md and report its contents.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
-            "--profile", "r2hc3", "--run-dir", str(run_dir), "--max-turns", "4", "--parallel", "off",
-            "--python", sys.executable, "--test-python", sys.executable, "--shell", "off",
-            "--check-cmd", f"{sys.executable} -c pass", "--quiet", "--json",
-        ])
-    finally:
-        server.shutdown()
-        server.server_close()
-    script.assert_consumed()
-    hashes = [hashlib.sha256(path.read_bytes()).hexdigest()
-              for path in sorted((run_dir / "wire").glob("*.request.json"))]
+    (repo / "notes.md").write_text("Notes.\n", encoding="utf-8")
+    removed = tree_without({}, tmp_path / "without-scopes", returning=NO_TASK_SCOPE)
+    launcher = tmp_path / "launch.py"
+    write_launcher(launcher)
+    task = "Inspect README.md and report its contents" + (" in notes.md. Only edit notes.md." if scoped else ".")
+    requests, rows = [], []
+    arms = [("current", ROOT), ("removed", removed)]
+    if not scoped:
+        arms.append(("published", pinned_tree("bb944536076c2210b108eb1d6f94516d48f08ff4", tmp_path_factory)))
+    for name, tree in arms:
+        script = Script({"steps": [
+            {"tool": "read", "arguments": {"path": "README.md"}},
+            *([{"tool": "str_replace", "arguments": {
+                "path": "notes.md", "old_str": "Notes.", "new_str": "A small task input."}}] if scoped else []),
+            {"tool": "done", "arguments": {"summary": "Read the task input."}},
+        ]})
+        server = serve(script)
+        run_dir = tmp_path / "run"
+        home = tmp_path / f"{name}-home"
+        home.mkdir()
+        # Give each comparison its own cache, even when the test session already has one.
+        monkeypatch.setenv("STATEFRAME_HOME", str(home / "stateframe"))
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("STATEFRAME_")}
+        environment.update(HOME=str(home), STATEFRAME_HOME=isolated_stateframe_home(), PYTHONHASHSEED="0",
+                           PYTHONPATH=str(tree / "src"), PYTHONDONTWRITEBYTECODE="1")
+        try:
+            result = run_monitored([
+                sys.executable, str(launcher), "run", "--repo", str(repo), "--task", task,
+                "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+                "--profile", "r2hc3", "--run-dir", str(run_dir), "--max-turns", "4", "--parallel", "off",
+                "--python", sys.executable, "--test-python", sys.executable, "--shell", "off",
+                "--check-cmd", f"{sys.executable} -c pass", "--quiet", "--json",
+            ], env=environment, run_dir=run_dir, expected_seconds=240, capture_output=True, text=True,
+                step=f"{name} task scope run")
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert result.returncode == 0, result.stdout + result.stderr
+        script.assert_consumed()
+        requests.append([path.read_bytes() for path in sorted((run_dir / "wire").glob("*.request.json"))])
+        rows.append(json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))["public_row"])
+        run_dir.rename(tmp_path / f"{name}-run")
 
-    assert exit_code == 0, capsys.readouterr().out
-    spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
-    assert "task_file_scope" not in spec["public_row"]
-    assert hashes == [
-        "d349c7c3ee5edf6ce972b8c9de4a8465d7d463d4bef942f5475463b6abb51a0b",
-        "f4955a79421704ffd6527177dc9ac865d35d8fef3936c0ee2f920b5159931b3b",
-        "f8cfaed17b7ddbaad181238bc10feef926bc4bacb845844952618c88306f77ae",
-        "dde75a76a31a01eac4975e86cab0f74a12c35e1fb7ef46718843d7f9585c4347",
-    ]
+    expected_sends = 3 if scoped else 2
+    assert all(len(arm_requests) == expected_sends for arm_requests in requests)
+    assert "task_file_scope" not in rows[1]
+    if scoped:
+        # The control: a task that names its files must behave differently without the feature.
+        assert rows[0]["task_file_scope"] == ["notes.md"]
+        assert rows[0] != rows[1]
+    else:
+        assert rows[0] == rows[1] == rows[2]
+        assert requests[0] == requests[1] == requests[2]

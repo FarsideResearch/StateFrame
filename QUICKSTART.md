@@ -58,7 +58,9 @@ Open `final.diff` in the run directory to review the result. By default, your
 repository stays unchanged. Use `--apply-changes` (also `--in-place`) to
 apply verified work, including a checked partial result on an eligible early stop.
 For completed submissions only, add `--on-incomplete review`.
-This also covers a pytest run that stops for lack of progress, and a run that cannot continue, for example because a test process hit its memory limit. If nothing was applied, `summary.json` says why. To lock every original test for the whole run as well:
+These options also cover a pytest run that stops for lack of progress or because a test process hit its memory limit. If nothing was applied, check `in_place_skipped` in `summary.json`. For example, a passing change to a [pinned check input](docs/guide/running.md#inputs-used-by-visible-checks) stays in the run directory for review.
+
+To lock every original test for the whole run as well:
 
 ```bash
 stateframe run --profile r2hc3 --repo path/to/your-repo --task "..." --in-place --protect-tests all --on-incomplete apply-checked

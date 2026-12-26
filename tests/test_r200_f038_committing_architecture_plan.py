@@ -308,7 +308,9 @@ def _assert_effects(run, repo, checkout, profile, allocator, raw, *, requests, r
     if _PLANNING_SWITCH in registry:
         assert environment[_PLANNING_SWITCH] == "off"
     else:
-        assert _PLANNING_SWITCH not in environment
+        # The run spec can record a retired setting supplied in an old profile.
+        # The request and event assertions prove it no longer has an effect.
+        assert environment.get(_PLANNING_SWITCH) == _read_json(profile)["switches"].get(_PLANNING_SWITCH)
     if _HERO_SOURCE_EVIDENCE in registry:
         assert environment[_HERO_SOURCE_EVIDENCE] == "off"
     else:
@@ -359,13 +361,18 @@ def _exercise(tmp_path, checkout, tag, args, env, provider, *, profile, allocato
 
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("allocator", ["off", "on"])
-def test_f038_committing_architecture_plan_off_request_bytes_match_pinned_099(
+def test_f038_retired_planning_setting_preserves_current_requests(
         tmp_path, tmp_path_factory, allocator):
     baseline = pinned_tree(PIN, tmp_path_factory)
     published = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    adjacent = pinned_tree("bb944536076c2210b108eb1d6f94516d48f08ff4", tmp_path_factory)
     shutil.copytree(ROOT / "examples/discount_bug", tmp_path / "repo")
     _write_launchers(tmp_path / "launcher.py", tmp_path / "child_wrapper.py")
     neutral = _shared_profile(baseline, ROOT, tmp_path / "shared-profile.json")
+    legacy_profile = tmp_path / "legacy-planning-profile.json"
+    legacy = _read_json(neutral)
+    legacy["switches"][_PLANNING_SWITCH] = "on"
+    legacy_profile.write_text(json.dumps(legacy), encoding="utf-8")
     base_args, base_env = _launch_args(tmp_path, baseline, "base", allocator=allocator, expected_release="0.9.9")
     published_args, published_env = _launch_args(tmp_path, published, "published", allocator=allocator,
                                                 expected_release="0.12.8")
@@ -373,6 +380,9 @@ def test_f038_committing_architecture_plan_off_request_bytes_match_pinned_099(
     assert _PLANNING_SWITCH in published_registry and _HERO_SOURCE_EVIDENCE in published_registry
     assert _RETIRED_GAPS.keys().isdisjoint(published_registry)
     published_env.update({_PLANNING_SWITCH: "off", _HERO_SOURCE_EVIDENCE: "off"})
+    adjacent_args, adjacent_env = _launch_args(tmp_path, adjacent, "adjacent", allocator=allocator,
+                                              expected_release="0.12.54")
+    adjacent_env[_HERO_SOURCE_EVIDENCE] = "off"
     current_args, current_env = _launch_args(tmp_path, ROOT, "current", allocator=allocator)
     # Preserve the historian's legacy source fitting only where the switch exists.
     flag, adjusted = historical_profile_args(ROOT, baseline, current_env)
@@ -387,19 +397,33 @@ def test_f038_committing_architecture_plan_off_request_bytes_match_pinned_099(
                                     profile=neutral, allocator=allocator, retired={})
         released = _exercise(tmp_path, published, "published", published_args, published_env, provider,
                              profile=neutral, allocator=allocator, retired={})
+        previous = _exercise(tmp_path, adjacent, "adjacent", adjacent_args, adjacent_env, provider,
+                             profile=neutral, allocator=allocator, retired={})
         current = _exercise(tmp_path, ROOT, "current", current_args, current_env, provider,
                             profile=neutral, allocator=allocator, retired={})
+        legacy_current = _exercise(tmp_path, ROOT, "current-legacy", current_args, current_env, provider,
+                                   profile=legacy_profile, allocator=allocator, retired={})
 
     differences = []
     for reference, observed, comparison in (
         (historical, compatible_base, "0.9.9 original / shared"),
-        ({phase: [expected_current_request(body, TASK) for body in requests]
-          for phase, requests in released.items()}, current, "0.12.8 / current on shared profile"),
+        (previous, current, "signed 0.12.54 / current on shared profile"),
+        (current, legacy_current, "current profile without / with the retired planning setting"),
     ):
         for phase, requests in reference.items():
             difference = _wire_difference(requests, observed[phase], step=f"{comparison}: {phase}")
             if difference is not None:
                 differences.append(difference)
+    # Check stable historical request bytes directly. Later resume turns
+    # carry different check guidance. Full comparisons use the more recent
+    # pinned release and the two current profiles above.
+    stable = {"before interruption": None, "capacity retry": None,
+              "resumed provider": 1, "reconstructed": 2}
+    for phase, end in stable.items():
+        reference = [expected_current_request(body, TASK) for body in released[phase][:end]]
+        difference = _wire_difference(reference, current[phase][:end], step=f"0.12.8 / current: {phase}")
+        if difference is not None:
+            differences.append(difference)
     if differences:
         pytest.fail("\n".join(differences), pytrace=False)
 

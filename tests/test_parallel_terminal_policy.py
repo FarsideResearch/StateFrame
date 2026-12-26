@@ -158,13 +158,14 @@ def test_consumed_block_dispatch_without_terminal_receipt_cannot_replay(tmp_path
 
 @pytest.mark.host_sandbox
 def test_parent_wire_refuses_unoffered_subframe_blocked(tmp_path: Path):
+    from _journal import measurement_events
     from fixtures.barrier_endpoint import BarrierEndpoint
     from fixtures.parallel.e2e_support import (
         assert_shipped_wire, copy_example, create_engine_venv, parent_wire_files,
         read_json, run_cli,
     )
 
-    python = create_engine_venv(tmp_path / 'engine-venv')
+    python = create_engine_venv(tmp_path / 'engine-venv', offline=True)
     repo = copy_example(tmp_path)
     run_dir = tmp_path / 'run'
     parent = [
@@ -183,6 +184,11 @@ def test_parent_wire_refuses_unoffered_subframe_blocked(tmp_path: Path):
     assert 'subframe_blocked' not in {
         tool['function']['name'] for tool in first['tools']}
     second = read_json(wires[1])
-    assert any('[kernel-menu] This action is not available' in str(message.get('content'))
+    assert any("[kernel-menu] This action is unavailable under this turn's tool authority"
+               in str(message.get('content'))
                for message in second['messages'] if message.get('role') == 'tool')
+    refusal, = [event for event in measurement_events(run_dir)
+                if event['kind'] == 'owner_menu_dispatch_refused' and event.get('tool_name') == 'subframe_blocked']
+    assert refusal['dispatch'] is False
+    assert not (run_dir / 'subframe-blocked.json').exists()
     assert not (run_dir / 'parallel').exists()

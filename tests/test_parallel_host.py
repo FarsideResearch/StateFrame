@@ -1282,8 +1282,19 @@ def test_unanswered_host_poll_has_terminal_timeout_without_parent_deadline(monke
         parallel._host_answer(SilentHost(), "status", "a", {"unit_id": "a"}, None)
 
 
+@pytest.fixture
+def worker_python(tmp_path):
+    """Bind isolated endpoint and worker processes to the tree under test."""
+    from acceptance._support import assert_tree_imports, tree_python
+
+    source = Path(__file__).resolve().parents[1] / "src"
+    python = tree_python(source, tmp_path / "subject")
+    assert_tree_imports(python, source, tmp_path)
+    return python
+
+
 @pytest.mark.host_sandbox
-def test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_path):
+def test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_path, worker_python):
     _process_table()
     root = Path(__file__).resolve().parents[1]
     repo = tmp_path / "repo"
@@ -1291,7 +1302,7 @@ def test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_pa
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
     endpoint_process = subprocess.Popen([
-        sys.executable, "-I", "-m", "stateframe.scripted_endpoint", "--script",
+        worker_python, "-I", "-B", "-m", "stateframe.scripted_endpoint", "--script",
         str(root / "examples/discount_bug.script.json"), "--port", "0",
     ], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
     supervisor = None
@@ -1305,7 +1316,7 @@ def test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_pa
         endpoint = Endpoint.from_args(url, "scripted", None)
         parent_options = RunOptions(
             repo, "Fix the pricing code so the tests pass.", endpoint, run_dir=tmp_path / "run",
-            max_turns=16, profile="r2hc3", parallel_mode="off", python=sys.executable,
+            max_turns=16, profile="r2hc3", parallel_mode="off", python=worker_python,
             test_python=sys.executable, extra_env={"HOME": str(tmp_path / "child-home")})
         parent_options._capabilities["python"] = parent_options.python
         parent_run, _, parent_spec = prepare(parent_options)
@@ -1371,8 +1382,8 @@ def test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_pa
                 _assert_subframe_f4_request({"tools": []}, "Subframe a: fix the pricing calculation")
             prepared = json.loads((worker_dir / "spec.json").read_bytes())
             assert prepared["profile"] == "r2hc3"
-            assert prepared["parallel_engine_python"] == parent_spec["capabilities"]["python"] == sys.executable
-            assert supervisor._workers[("call", "a", 1)].handle.process.args[0] == sys.executable
+            assert prepared["parallel_engine_python"] == parent_spec["capabilities"]["python"] == worker_python
+            assert supervisor._workers[("call", "a", 1)].handle.process.args[0] == worker_python
         except Exception as error:
             pytest.fail(f"{error}\n{_worker_diagnostics(worker_dir)}", pytrace=False)
     finally:
@@ -1384,7 +1395,7 @@ def test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_pa
 
 
 @pytest.mark.host_sandbox
-def test_interrupted_worker_resume_replays_exact_wire_without_authorizing_replayed_sends(tmp_path):
+def test_interrupted_worker_resume_replays_exact_wire_without_authorizing_replayed_sends(tmp_path, worker_python):
     _process_table()
     root = Path(__file__).resolve().parents[1]
     repo = tmp_path / "repo"
@@ -1396,7 +1407,7 @@ def test_interrupted_worker_resume_replays_exact_wire_without_authorizing_replay
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
     endpoint_process = subprocess.Popen(
-        [sys.executable, "-I", "-m", "stateframe.scripted_endpoint", "--script", str(script_path), "--port", "0"],
+        [worker_python, "-I", "-B", "-m", "stateframe.scripted_endpoint", "--script", str(script_path), "--port", "0"],
         cwd=root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     worker_dir = None
     first_handle = None
@@ -1410,14 +1421,14 @@ def test_interrupted_worker_resume_replays_exact_wire_without_authorizing_replay
         endpoint = Endpoint.from_args(endpoint_url, "scripted", None)
         parent_options = RunOptions(
             repo, "Fix the pricing code so the tests pass.", endpoint, run_dir=tmp_path / "parent-run",
-            max_turns=16, profile="r2hc3", parallel_mode="off", python=sys.executable,
+            max_turns=16, profile="r2hc3", parallel_mode="off", python=worker_python,
             test_python=sys.executable, extra_env={"LLAMA_CPP_TOKENIZE_URL": endpoint_url + "/tokenize",
                                                    "HOME": str(tmp_path / "child-home")})
         parent_options._capabilities["python"] = parent_options.python
         parent_run, _, parent_spec = prepare(parent_options)
         assert parent_spec["profile"] == "r2hc3"
         assert parent_spec["environment"]["STATEFRAME_F4"] == "on"
-        assert parent_spec["capabilities"]["python"] == sys.executable
+        assert parent_spec["capabilities"]["python"] == worker_python
 
         call_root = parent_run / "parallel" / "call"
         frozen = _snapshot(parent_run / "parent", call_root, 0)

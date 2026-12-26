@@ -251,6 +251,8 @@ its result is recorded still counts as spent on resume.
 
 ## Where to see results
 
+The worker records file permissions along with the contents it checked. When preparing a subframe, StateFrame takes the read and execute permissions of existing sources, checks and their directories from the starting snapshot. This keeps a restrictive file creation mask such as `umask 077` from invalidating a passing result when the parent verifies the proposal.
+
 Each actual request is saved as `wire/NNNN.request.json`. Inspect the parent run and each subframe run directory to
 review the bytes actually sent, including the subframe task text and restricted tool schemas.
 

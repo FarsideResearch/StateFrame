@@ -8,9 +8,11 @@ import os
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,11 @@ class ExampleCommand:
     label: str
     arguments: tuple[str, ...]
     example: str
+    own_copy: bool = False  # runs on a copy of the example, because the command changes its repository
+
+
+# A command for the reader's own project runs on a copy of this example, with every option as documented.
+READER_PROJECTS = {("QUICKSTART.md", "path/to/your-repo"): ("discount_bug", "Make the failing price check pass.")}
 
 
 def commands(source: Path) -> tuple[ExampleCommand, ...]:
@@ -47,6 +54,14 @@ def commands(source: Path) -> tuple[ExampleCommand, ...]:
                 if "--repo" not in argv:
                     raise AssertionError(f"{document_name}: run command has no --repo: {line}")
                 repo = argv[argv.index("--repo") + 1]
+                stand_in = READER_PROJECTS.get((document_name, repo))
+                if stand_in is not None:
+                    if argv.count("...") != 1 or argv[argv.index("...") - 1] != "--task":
+                        raise AssertionError(f"{document_name}: expected --task \"...\" in {line}")
+                    name, task = stand_in
+                    argv[argv.index("...")] = task
+                    found.append(ExampleCommand(f"{document_name}: {line}", tuple(argv[1:]), name, own_copy=True))
+                    continue
                 if not repo.startswith("examples/"):
                     if document == source / "README.md" and repo == "~/code/shop":
                         continue  # the documented sketch for a reader's own repository
@@ -59,7 +74,7 @@ def commands(source: Path) -> tuple[ExampleCommand, ...]:
                 found.append(ExampleCommand(f"{document_name}: {line}", tuple(argv[1:]), name))
     scripted = {path.name.removesuffix(".script.json")
                 for path in (source / "examples").glob("*.script.json")}
-    for name in sorted(scripted - {item.example for item in found}):
+    for name in sorted(scripted - {item.example for item in found if not item.own_copy}):
         repo = source / "examples" / name
         readme = repo / "README.md"
         if not repo.is_dir() or not readme.is_file():
@@ -75,26 +90,62 @@ def commands(source: Path) -> tuple[ExampleCommand, ...]:
     return tuple(found)
 
 
+def delivered(before: Path, repo: Path, run_dir: Path) -> bool:
+    """Check the applied text changes against StateFrame's exact recorded diff."""
+    from stateframe.workcopy import WorkCopy, unified_diff
+
+    diff = run_dir / "final.diff"
+    if not diff.is_file():
+        return False
+    baseline = {
+        path.relative_to(before).as_posix(): sha256(path.read_bytes()).hexdigest()
+        for path in before.rglob("*") if path.is_file() and not path.is_symlink()
+    }
+    actual = unified_diff(WorkCopy(before, repo, baseline)).encode("utf-8")
+    return bool(actual) and b"binary/line-ending change:" not in actual and diff.read_bytes() == actual
+
+
+# Run readback with the clean install too. The sweep itself can run from a source-only environment.
+_DELIVERY_CHECK = """
+from pathlib import Path
+from runpy import run_path
+import sys
+sys.exit(not run_path(sys.argv[1])["delivered"](*map(Path, sys.argv[2:])))
+"""
+
+
 def outcome(requests: int, result: str) -> bool:
     return requests >= 1 and result == "SUBMITTED"
+
+
+def repository(case: ExampleCommand, source: Path, run_dir: Path) -> Path:
+    example = source / "examples" / case.example
+    return run_dir.with_name(f"{run_dir.name}-repository") if case.own_copy else example
 
 
 def installed_run_arguments(case: ExampleCommand, source: Path, run_dir: Path,
                             endpoint: str, test_python: Path) -> list[str]:
     argv = list(case.arguments)
-    argv[argv.index("--repo") + 1] = str(source / "examples" / case.example)
+    argv[argv.index("--repo") + 1] = str(repository(case, source, run_dir))
     test_interpreter = ["--test-python", str(test_python)] if case.example == "parallel_fixes" else []
     return [*argv, *test_interpreter, "--endpoint", endpoint, "--model", "scripted",
             "--run-dir", str(run_dir)]
 
 
-def sweep(source: Path, work: Path, *, cases: tuple[ExampleCommand, ...] | None = None
-          ) -> list[tuple[str, int, str]]:
+def sweep(source: Path, work: Path, *, cases: tuple[ExampleCommand, ...] | None = None,
+          offline: bool = False) -> list[tuple[str, int, str]]:
     cases = cases if cases is not None else commands(source)
+    index_args = ["--no-index", "--disable-pip-version-check"] if offline else []
+    if offline:
+        from fixtures.offline_wheelhouse import core_install_args
+
+        dependencies = ["--disable-pip-version-check", *core_install_args(source)]
+    else:
+        dependencies = ["-r", str(source / "requirements.txt")]
     wheel_dir = work / "wheels"
     wheel_dir.mkdir(parents=True)
     build = run_monitored(
-        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
+        [sys.executable, "-m", "pip", "wheel", *index_args, "--no-deps", "--no-build-isolation",
          "--wheel-dir", str(wheel_dir), str(source)],
         capture_output=True, text=True, expected_seconds=scaled(180),
         step="build StateFrame wheel", watch_paths=(wheel_dir,),
@@ -115,7 +166,7 @@ def sweep(source: Path, work: Path, *, cases: tuple[ExampleCommand, ...] | None 
         raise AssertionError(virtualenv.stdout + virtualenv.stderr)
     python = environment_dir / "bin/python"
     executable = environment_dir / "bin/stateframe"
-    for arguments in (("--no-deps", str(wheels[0])), ("-r", str(source / "requirements.txt"))):
+    for arguments in ([*index_args, "--no-deps", str(wheels[0])], dependencies):
         install = run_monitored(
             [str(python), "-m", "pip", "install", *arguments],
             capture_output=True, text=True, expected_seconds=scaled(180),
@@ -132,6 +183,9 @@ def sweep(source: Path, work: Path, *, cases: tuple[ExampleCommand, ...] | None 
     for index, case in enumerate(cases):
         script = source / "examples" / f"{case.example}.script.json"
         run_dir = work / f"run-{index}"
+        example, repo = source / "examples" / case.example, repository(case, source, run_dir)
+        if case.own_copy:
+            shutil.copytree(example, repo)
 
         def run_case(endpoint: str) -> subprocess.CompletedProcess[str]:
             return run_monitored(
@@ -186,6 +240,14 @@ def sweep(source: Path, work: Path, *, cases: tuple[ExampleCommand, ...] | None 
         if process.returncode and outcome(requests, result):
             tail = (process.stderr or process.stdout or "").strip()[-600:]
             results[-1] = (case.label, requests, f"EXIT_{process.returncode}: {tail}")
+        elif outcome(requests, result) and "--in-place" in case.arguments:
+            readback = subprocess.run(
+                [str(python), "-I", "-c", _DELIVERY_CHECK, str(Path(__file__).resolve()),
+                 str(example), str(repo), str(run_dir)],
+                env=environment, capture_output=True, text=True, timeout=scaled(20), check=False,
+            )
+            if readback.returncode:
+                results[-1] = (case.label, requests, "DELIVERY_DIFF_MISMATCH")
     return results
 
 

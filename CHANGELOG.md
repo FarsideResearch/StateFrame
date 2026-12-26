@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.55 (2026-12-26)
+
+- **Partial results respect pinned check inputs.** A run could refuse a submission because it changed a file used by a visible pytest check, then apply the same change when the run hit its limit. StateFrame now keeps that change for review and explains why in `summary.json`. A mutation write grant alone does not make a pinned input editable.
+- **Parallel checks keep their results under a restrictive file mask.** When the worker wrote its private copies with different read permissions, the parent could discard a passing check receipt. The worker now uses the starting file permissions when preparing the check.
+
 ## 0.12.54 (2026-12-24)
 
 - **Blocked runs keep your finished work.** A run that ends `CONTINUATION_BLOCKED` now applies checked work under the same conditions as other early stops. Before, finished and checked changes stayed in the run directory, for example after a test process was stopped at its memory limit.

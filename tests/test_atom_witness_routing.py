@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from test_witness_decoupled_loop import (
     _events,
     _scenario,
 )
+from tools.feature_removed import removed_calls, tree_without
 from tools.pinned_tree import pinned_tree
 
 PATH = "tests/_witness/test_W_O1.py"
@@ -30,9 +32,6 @@ NODE = f"{PATH}::test_value"
 ATOM = "A1"
 SWITCH = "STATEFRAME_DECOMP_ATOMS"
 CHECK = "from sample import value\n\ndef test_value():\n    assert value() == 1\n"
-# Release integration after atoms shipped off, the disabled obligations tool
-# was removed from the solver menu, and done deferral counted delivered reds.
-BASE = "899f84bcc4256069c75afd07897f80a7c738ff62"
 
 
 @pytest.fixture
@@ -309,12 +308,29 @@ def test_reauthoring_does_not_verify_a_delivered_product_repair(rail):
     assert not rail.rows("witness_repair_verified")
 
 
+FAULTY = 'if a < 0:\n        raise ValueError("negative operand")\n    return a + b'
+# Differs from the starting file: `done` refuses a finish that changes nothing.
+REPAIR = _step("str_replace", path="pkg/core.py", old_str=FAULTY, new_str="return b + a")
+
+
+# Registers the delivered red as an atom, so that the run has something to route.
+REGISTER_ATOM = '''
+_testmaker_execute_current = execute_current
+
+def execute_current(root, state, journal, **kwargs):
+    if not atom_checks(state) and (record := state.get("blind_witnesses", {}).get("O1")):
+        register_atom_check(state, atom="A1", node=record["path"] + "::test_O1_negative",
+                            source_digest=record["sha256"], public_basis="public-clause:1", assertion_line=4)
+    return _testmaker_execute_current(root, state, journal, **kwargs)
+'''
+
+
 def _wire_scenario(tmp_path, *extra_steps, profile_source=ROOT, profile_switches=None):
     return _scenario(tmp_path, [
         EXTRACTION,
         PUBLIC_CHECK,
         _step("str_replace", path="pkg/core.py", old_str="return a + b",
-              new_str='if a < 0:\n        raise ValueError("negative operand")\n    return a + b'),
+              new_str=FAULTY),
         AUTHOR,
         *extra_steps,
         DONE,
@@ -329,20 +345,9 @@ def test_routed_red_and_visible_repair_through_solver_loop(tmp_path, monkeypatch
                     ignore=shutil.ignore_patterns("__pycache__"))
     executor = package_root / "src/stateframe/engine/kernel_witness_execution.py"
     with executor.open("a", encoding="utf-8") as stream:
-        stream.write('''
-_testmaker_execute_current = execute_current
-
-def execute_current(root, state, journal, **kwargs):
-    if not atom_checks(state) and (record := state.get("blind_witnesses", {}).get("O1")):
-        register_atom_check(state, atom="A1", node=record["path"] + "::test_O1_negative",
-                            source_digest=record["sha256"], public_basis="public-clause:1", assertion_line=4)
-    return _testmaker_execute_current(root, state, journal, **kwargs)
-''')
+        stream.write(REGISTER_ATOM)
     monkeypatch.setattr(enginecheck, "ROOT", package_root)
-    scenario = _wire_scenario(tmp_path, _step(
-        "str_replace", path="pkg/core.py", old_str='if a < 0:\n        raise ValueError("negative operand")\n    ',
-        new_str="",
-    ))
+    scenario = _wire_scenario(tmp_path, REPAIR)
     scenario = replace(scenario, switches={"STATEFRAME_WITNESS_DECOUPLED": "on", SWITCH: "on"})
     trace = enginecheck.run(scenario, tmp_path / "route")
     assert trace.exit_code == 0, trace.output
@@ -358,34 +363,41 @@ def execute_current(root, state, journal, **kwargs):
 
 @pytest.mark.host_sandbox
 def test_switch_off_preserves_base_solver_request_bytes(tmp_path, tmp_path_factory):
-    reference = pinned_tree(BASE, tmp_path_factory)
-    scenario = replace(
-        _wire_scenario(
-            tmp_path, _step("read", path="pkg/core.py"), profile_source=reference,
-            # The pinned reference predates fc1bc76f, so its scope identities still vary per run.
-            profile_switches={"STATEFRAME_CONTEXT_SCOPE_ISOLATION": "0"},
-        ),
-        switches={
-            "STATEFRAME_WITNESS_DECOUPLED": "on",
-            "STATEFRAME_REQUIRED_TEST_LEDGER": "off",
-        },
-    )
-    # The pinned reference predates visible no-break; hold it off on current runs.
-    current = replace(scenario, switches={**scenario.switches, "STATEFRAME_VISIBLE_NO_BREAK": "off"})
-    off = replace(current, switches={**current.switches, SWITCH: "off"})
+    """Unset or off, atom routing changes no request: the baseline is this tree without atoms."""
+    without = tree_without({
+        "engine/kernel_decomp_atoms.py": ("admit_atoms", "bind_receipt", "parse_atom", "render_atom"),
+        "engine/kernel_witness_execution.py": ("register_atom_check", "_atom_verdict"),
+    }, tmp_path / "without")
+    scenario = replace(_wire_scenario(tmp_path, _step("read", path="pkg/core.py")), switches={
+        "STATEFRAME_WITNESS_DECOUPLED": "on",
+        "STATEFRAME_REQUIRED_TEST_LEDGER": "off",
+    })
+    off = replace(scenario, switches={**scenario.switches, SWITCH: "off"})
+    published = pinned_tree("bb944536076c2210b108eb1d6f94516d48f08ff4", tmp_path_factory)
     with ThreadPoolExecutor(max_workers=3) as runs:
-        base_run = runs.submit(enginecheck.run, scenario, tmp_path / "baseline", source_root=reference)
-        unset_run = runs.submit(enginecheck.run, current, tmp_path / "unset")
+        base_run = runs.submit(enginecheck.run, scenario, tmp_path / "baseline", source_root=without)
+        unset_run = runs.submit(enginecheck.run, scenario, tmp_path / "unset")
         off_run = runs.submit(enginecheck.run, off, tmp_path / "off")
+        published_run = runs.submit(enginecheck.run, off, tmp_path / "published", source_root=published)
         baseline = base_run.result()
-        candidates = (("unset", unset_run.result()), ("off", off_run.result()))
+        candidates = (("unset", unset_run.result()), ("off", off_run.result()),
+                      ("published 0.12.54", published_run.result()))
     assert baseline.exit_code == 0, baseline.output
     assert _events(baseline, "witness_red_delivered")
-    assert not _events(baseline, "decomp_atom_routed")
+    assert not removed_calls(without)
     for name, current in candidates:
         assert current.exit_code == 0, current.output
         assert current.requests == baseline.requests, name
         assert not _events(current, "decomp_atom_routed")
+
+    # With atoms on and one registered, the same run does reach the removed code.
+    reached = tree_without({"engine/kernel_witness_execution.py": ("_atom_verdict",)}, tmp_path / "reached")
+    with (reached / "src/stateframe/engine/kernel_witness_execution.py").open("a", encoding="utf-8") as stream:
+        stream.write(REGISTER_ATOM)
+    on = replace(scenario, switches={**scenario.switches, SWITCH: "on"})
+    with suppress(enginecheck.HarnessError):
+        enginecheck.run(on, tmp_path / "on", source_root=reached)
+    assert removed_calls(reached)
 
 
 @pytest.mark.host_sandbox
@@ -406,7 +418,7 @@ def test_atoms_never_swallow_unbound_decoupled_witness_red(tmp_path, monkeypatch
         EXTRACTION,
         PUBLIC_CHECK,
         _step("str_replace", path="pkg/core.py", old_str="return a + b",
-              new_str='if a < 0:\n        raise ValueError("negative operand")\n    return a + b'),
+              new_str=FAULTY),
         AUTHOR,
         _step("read", path="pkg/core.py"),
         DONE,
@@ -432,9 +444,7 @@ def test_done_defers_each_time_for_delivered_unbound_witness_red(tmp_path, visib
     }
     if visible_no_break is not None:
         switches["STATEFRAME_VISIBLE_NO_BREAK"] = visible_no_break
-    repair = _step("str_replace", path="pkg/core.py",
-                   old_str='if a < 0:\n        raise ValueError("negative operand")\n    ', new_str="")
-    scenario = replace(scenario, switches=switches, steps=[*scenario.steps, DONE, repair, DONE])
+    scenario = replace(scenario, switches=switches, steps=[*scenario.steps, DONE, REPAIR, DONE])
     trace = enginecheck.run(scenario, tmp_path / "deferral")
 
     assert trace.exit_code == 0, trace.output
@@ -457,9 +467,7 @@ def test_done_defers_each_time_for_delivered_unbound_witness_red(tmp_path, visib
 
 @pytest.mark.host_sandbox
 def test_done_does_not_defer_for_repaired_unbound_witness_red(tmp_path):
-    repair = _step("str_replace", path="pkg/core.py",
-                   old_str='if a < 0:\n        raise ValueError("negative operand")\n    ', new_str="")
-    scenario = _wire_scenario(tmp_path, _step("read", path="pkg/core.py"), repair)
+    scenario = _wire_scenario(tmp_path, _step("read", path="pkg/core.py"), REPAIR)
     trace = enginecheck.run(replace(scenario, switches={
         SWITCH: "on",
         "STATEFRAME_WITNESS_DECOUPLED": "on",
