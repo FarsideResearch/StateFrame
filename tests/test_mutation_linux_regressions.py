@@ -421,11 +421,38 @@ def _seed_qualification(state_home: Path, *, ok: bool) -> None:
         }],
     }
     path = state_home / "mutations" / "qualified.json"
-    path.write_text(json.dumps({
-        "schema": "stateframe-mutation-qualified/1",
-        "binding": _binding(),
-        "report": report,
-    }, separators=(",", ":")), encoding="utf-8")
+    # Qualification ignores files writable by anyone other than their owner.
+    with open(path, "w", encoding="utf-8",
+              opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        json.dump({
+            "schema": "stateframe-mutation-qualified/1",
+            "binding": _binding(),
+            "report": report,
+        }, stream, separators=(",", ":"))
+
+
+def test_m2_seeded_qualification_is_used_under_group_writable_umask(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import kernel_mutate_qualify
+
+    (tmp_path / "mutations").mkdir()
+    monkeypatch.setattr(kernel_mutate_qualify, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(kernel_mutate_qualify, "_binding", dict)
+    monkeypatch.setattr(
+        kernel_mutate_qualify, "selftest",
+        lambda _home: pytest.fail("the fixture's qualification record was rejected"),
+    )
+    previous_umask = os.umask(0o002)
+    try:
+        _seed_qualification(tmp_path, ok=False)
+        failed = kernel_mutate_qualify.qualify(tmp_path)
+        _seed_qualification(tmp_path, ok=True)
+        passed = kernel_mutate_qualify.qualify(tmp_path)
+    finally:
+        os.umask(previous_umask)
+
+    assert not failed.ok and passed.ok
 
 
 @pytest.mark.host_sandbox

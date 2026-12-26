@@ -7,7 +7,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -327,6 +327,49 @@ def matches_retained_delivery(
         path in selected and selected[path] == verified_files.get(path)
         for path in changes
     )
+
+
+def visible_input_check_row(row: Mapping[str, object], original_test_paths: Mapping[str, str]) -> dict[str, object]:
+    """Send only visible selection and input-role metadata. Read sources from the starter."""
+    metadata = ("tier", "runner_kind", "msg", "_bridge_ordinary_brief",
+                "public_check_paths", "scoped_edits", "scope_source", "visible_target_path",
+                "test_command", "visible_acceptance_cases", "visible_collection_args",
+                "visible_selection_error")
+    files = row.get("files")
+    public_tests = row.get("public_tests")
+    test_files = row.get("test_file_paths")
+    return {
+        **{key: row[key] for key in metadata if key in row},
+        "files": dict.fromkeys(files if isinstance(files, Mapping) else ()),
+        "public_tests": dict.fromkeys(public_tests if isinstance(public_tests, Mapping) else ()),
+        "test_file_paths": sorted(set(test_files if isinstance(test_files, (list, tuple)) else ())
+                                  | original_test_paths.keys()),
+    }
+
+
+def visible_input_apply_refusal(
+    work: workcopy.WorkCopy,
+    verified_files: Mapping[str, str],
+    verify: Callable[[Path, tuple[str, ...]], Mapping[str, object]],
+) -> str | None:
+    """Compare against the task start even when applying over a resumed delivery."""
+    changed = tuple(sorted(path for path, digest in work.baseline.items()
+                           if verified_files.get(path) != digest))
+    if not changed:
+        return None
+    unavailable = "the original visible check inputs could not be verified"
+    if work.snapshot is None:
+        return unavailable
+    receipt = verify(work.snapshot, changed)
+    if receipt.get("execution_stop") or "changed_visible_input" not in receipt:
+        return unavailable
+    path = receipt["changed_visible_input"]
+    if path is None:
+        return None
+    if not isinstance(path, str) or path not in changed:
+        return unavailable
+    change = "edited" if path in verified_files else "deleted"
+    return f"pinned visible check input {path!r} was {change}"
 
 
 def prior_incomplete_context(

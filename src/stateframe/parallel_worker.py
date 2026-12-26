@@ -509,6 +509,59 @@ def _open_directory_nofollow(path: Path) -> int:
         raise
 
 
+def set_overlay_modes(root: Path, manifest: SnapshotManifest, paths: frozenset[str]) -> None:
+    """Match freshly written unit sources and checks to their frozen input modes.
+
+    The engine writes these files from text before the first check. The caller's
+    umask can otherwise change read or execute bits that the receipt must bind.
+    New paths have no starting mode. Never modify a shared inode or follow a link.
+    """
+    for name in sorted(name for name in paths if name in manifest.files):
+        path = root / name
+        try:
+            directory = _open_directory_nofollow(path.parent)
+            try:
+                descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                     dir_fd=directory)
+            finally:
+                os.close(directory)
+            try:
+                info = os.fstat(descriptor)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.geteuid()):
+                    raise WorkerPreparationError(f"unsafe subframe overlay file: {name}")
+                # Only the owner needs to edit this private copy. Preserve read and
+                # execute bits without introducing special or shared write bits.
+                mode = (manifest.files[name] & 0o555) | stat.S_IWUSR
+                if stat.S_IMODE(info.st_mode) != mode:
+                    os.fchmod(descriptor, mode)
+            finally:
+                os.close(descriptor)
+        except (OSError, ValueError) as error:
+            raise WorkerPreparationError(f"cannot set subframe overlay mode: {name}") from error
+
+    # The check digest also includes directories created by mkdir(parents=True).
+    # Work from the leaves up so each child is ready before its parent changes.
+    for name in sorted(manifest.directories, key=lambda p: p.count("/"), reverse=True):
+        try:
+            try:
+                directory = _open_directory_nofollow(root / name)
+            except FileNotFoundError:
+                # Empty or excluded directories need not be present in the overlay.
+                continue
+            try:
+                info = os.fstat(directory)
+                if info.st_uid != os.geteuid():
+                    raise WorkerPreparationError(f"unsafe subframe overlay directory: {name}")
+                mode = (manifest.directories[name] & 0o555) | stat.S_IWUSR
+                if stat.S_IMODE(info.st_mode) != mode:
+                    os.fchmod(directory, mode)
+            finally:
+                os.close(directory)
+        except (OSError, ValueError) as error:
+            raise WorkerPreparationError(f"cannot set subframe directory mode: {name}") from error
+
+
 def _secure_unbound_workspace_run_dir(run_dir: Path) -> None:
     try:
         directory = _open_directory_nofollow(run_dir)

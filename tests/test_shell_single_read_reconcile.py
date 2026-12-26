@@ -315,8 +315,8 @@ class _ReadCounter:
 def _counts(tmp_path, monkeypatch, *, single: bool, after_native_edit: bool, sandboxed=True,
             aged=True):
     from dataclasses import replace
-    if aged:
-        monkeypatch.setattr(kernel_effects, "_SCAN_RACY_WINDOW_NS", 0)
+    # A real window would depend on how long the setup takes on a busy machine.
+    monkeypatch.setattr(kernel_effects, "_SCAN_RACY_WINDOW_NS", 0 if aged else 3_600_000_000_000)
     files = {f"src/mod_{index:03d}.py": f"MOD = {index}\n".encode() for index in range(40)}
     tool, root, run = _make(tmp_path, single=single, files=files, scoped=False)
     if not sandboxed:

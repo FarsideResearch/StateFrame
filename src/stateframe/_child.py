@@ -1357,9 +1357,12 @@ def install_repo_context(rr, parent: Path, *, shared_snapshot: Path | None = Non
             raise RuntimeError("shared subframe context lacks authenticated manifest identities")
         try:
             try:
-                from .parallel_worker import read_snapshot_manifest
+                from .parallel_worker import read_snapshot_manifest, set_overlay_modes
             except ImportError:
-                from stateframe.parallel_worker import read_snapshot_manifest
+                from stateframe.parallel_worker import (
+                    read_snapshot_manifest,
+                    set_overlay_modes,
+                )
             shared_manifest = read_snapshot_manifest(
                 shared_snapshot, snapshot_manifest_digest, verify_contents=False,
                 verify_inventory=False)
@@ -1444,10 +1447,10 @@ def install_repo_context(rr, parent: Path, *, shared_snapshot: Path | None = Non
                         destination.chmod(original_mode | stat.S_IWUSR)
                         continue
                     # Clone immutable snapshot bytes without exposing a mutable hardlink.
-                    # Match the old private-context mode derived from the read-only snapshot.
+                    # The storage copy is read-only. Use the original input's read bits.
                     _copy_shared_context_file(
                         source, destination,
-                        mode=stat.S_IMODE(source_mode) | stat.S_IWUSR)
+                        mode=(original_mode & 0o444) | stat.S_IWUSR)
                 done["shared_snapshot"] = shared_root
                 done["shared_snapshot_digest"] = shared_manifest.digest
             else:
@@ -1476,6 +1479,8 @@ def install_repo_context(rr, parent: Path, *, shared_snapshot: Path | None = Non
             # must start with the original check bytes, including for editable tests.
             for relative in sorted(frozen.keys() & (fileset.parent.keys() | fileset.public_tests.keys())):
                 shutil.copyfile(parent / relative, root / relative)
+        if initializing and shared_manifest is not None:
+            set_overlay_modes(root, shared_manifest, excluded)
         if context is not None:
             admitted_snapshot.finalize_worker(context, written)
         return written

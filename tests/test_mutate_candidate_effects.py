@@ -188,7 +188,8 @@ def _step(op: str, ident: str | None = None, args: dict | None = None) -> dict:
 
 
 def _writer_run(tmp_path: Path, *extra: str, max_turns: int = 20,
-                expected_exit_code: int = 0) -> tuple[Path, Path, dict]:
+                expected_exit_code: int = 0, finish: bool = True,
+                check_path_expression: str = "Path('notes.txt')") -> tuple[Path, Path, dict]:
     from stateframe.scripted_endpoint import Script, serve
 
     repo = tmp_path / "repo"
@@ -197,13 +198,17 @@ def _writer_run(tmp_path: Path, *extra: str, max_turns: int = 20,
     (repo / "reader.py").write_text("def read_report(): return None\n")
     (repo / "notes.txt").write_bytes(PRE)
     (repo / "test_notes.py").write_text("from pathlib import Path\n\ndef test_notes():\n"
-                                        f"    assert Path('notes.txt').read_bytes() == {POST!r}\n")
-    script = Script({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": [
+                                        f"    assert {check_path_expression}.read_bytes() == {POST!r}\n")
+    steps = [
         _step("enter", args={"goal": "Append a line to notes.txt", "needs": {"writes": True}}),
         _step("submit", args={"manifest": WRITER_MANIFEST, "files": {"main.py": WRITER_SOURCE}}),
         _step("use", "notes_writer", {"input": {"input_id": "in0"}, "inputs": ["notes.txt"]}),
-        {"tool": "done", "required": True, "arguments": {"summary": "Notes written."}},
-    ]})
+    ]
+    if finish:
+        steps.append({"tool": "done", "required": True, "arguments": {"summary": "Notes written."}})
+    else:
+        steps.append({"tool": "run_tests", "required": True, "arguments": {"target": "test_notes.py"}})
+    script = Script({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": steps})
     server = serve(script)
     home = tmp_path / "home"
     home.mkdir()
@@ -259,7 +264,34 @@ def test_committed_write_grant_does_not_unpin_visible_check_input(tmp_path):
     assert summary["check_outcome"] == "pass"
     assert summary["succeeded"] is False
     assert summary["applied_in_place"] == []
+    assert "pinned visible check input 'notes.txt' was edited" in summary["in_place_skipped"]
+    assert not (run / "apply-pending.json").exists()
     request = json.loads((run / "wire" / "0005.request.json").read_text())
     assert any(message["role"] == "tool" and
                "test_notes.py::test_notes: pinned input notes.txt was edited" in message.get("content", "")
                for message in request["messages"])
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.skipif(sys.platform != "linux", reason="mutation launches require the Linux sandbox")
+@pytest.mark.parametrize("grant_edit", [False, True], ids=["pinned", "explicit-edit"])
+def test_incomplete_write_uses_actual_input_reads_without_done(tmp_path, grant_edit):
+    flags = ("--edit", "./notes.txt") if grant_edit else ()
+    repo, run, summary = _writer_run(
+        tmp_path, "--in-place", *flags, max_turns=4, expected_exit_code=1, finish=False,
+        check_path_expression="Path('notes' + '.txt')",
+    )
+    assert summary["runtime_outcome"] == "budget_stop"
+    assert summary["check_outcome"] == "pass"
+    assert summary["succeeded"] is False
+    assert (run / "workspace" / "notes.txt").read_bytes() == POST
+    assert not (run / "apply-pending.json").exists()
+    if grant_edit:
+        assert (repo / "notes.txt").read_bytes() == POST, summary.get("in_place_skipped")
+        assert summary["applied_in_place"] == ["notes.txt"]
+        assert summary["applied_incomplete"] is True
+    else:
+        assert (repo / "notes.txt").read_bytes() == PRE
+        assert summary["applied_in_place"] == []
+        assert "pinned visible check input 'notes.txt' was edited" in summary["in_place_skipped"]
+        assert not (run / "apply-receipt.json").exists()

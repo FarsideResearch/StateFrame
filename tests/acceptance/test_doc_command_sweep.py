@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from ._support import assert_tree_imports, tree_python
-from .doc_command_sweep import commands, installed_run_arguments, outcome, sweep
+from .doc_command_sweep import commands, delivered, installed_run_arguments, outcome, sweep
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +42,38 @@ def test_parallel_example_uses_its_documented_opt_in():
     assert case.arguments[parallel_index + 1] == "2"
 
 
+@pytest.mark.host_sandbox
+def test_command_for_a_reader_project_runs_as_documented_on_a_copy(tmp_path):
+    case, = (case for case in commands(ROOT) if case.own_copy)
+    arguments = installed_run_arguments(case, ROOT, tmp_path / "run-0", "http://127.0.0.1:9000/v1", tmp_path / "python")
+    assert arguments[arguments.index("--repo") + 1] == str(tmp_path / "run-0-repository")
+    assert "..." not in arguments
+    documented = ["--in-place", "--protect-tests", "all", "--on-incomplete", "apply-checked"]
+    assert arguments[arguments.index("--in-place"):][:len(documented)] == documented
+    # The example keeps its own documented run as well.
+    assert any(other.example == case.example and not other.own_copy for other in commands(ROOT))
+    result, = sweep(ROOT, tmp_path / "installed", cases=(case,), offline=True)
+    label, requests, status = result
+    assert label == case.label and outcome(requests, status), result
+
+
+def test_a_run_in_place_must_deliver_exactly_its_own_changes(tmp_path):
+    before, repo, run = (tmp_path / name for name in ("before", "repo", "run"))
+    for folder in (before, repo, run):
+        folder.mkdir()
+    for folder in (before, repo):
+        (folder / "a.py").write_text("A = 1\n")
+        (folder / "b.py").write_text("B = 1\n")
+    (run / "final.diff").write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-A = 1\n+A = 2\n")
+    assert not delivered(before, repo, run)
+    (repo / "a.py").write_text("A = 999\n")
+    assert not delivered(before, repo, run)
+    (repo / "a.py").write_text("A = 2\n")
+    assert delivered(before, repo, run)
+    (repo / "b.py").write_text("B = 2\n")
+    assert not delivered(before, repo, run)
+
+
 def test_clean_install_sweep_pins_the_example_check_interpreter(tmp_path):
     case = next(case for case in commands(ROOT) if case.example == "parallel_fixes")
     interpreter = tmp_path / "venv" / "bin" / "python"
@@ -69,7 +101,7 @@ def test_documented_and_bundled_examples_submit_from_clean_install(tmp_path):
     # sweep tests installed wheels in fresh venvs; also prove direct source imports stay tree-local.
     python = tree_python(ROOT / "src", tmp_path / "current-python")
     assert_tree_imports(python, ROOT / "src", tmp_path)
-    results = sweep(ROOT, tmp_path)
+    results = sweep(ROOT, tmp_path, offline=True)
     assert len(results) == len(cases)
     assert all(outcome(requests, result) for _, requests, result in results), results
 
@@ -113,7 +145,7 @@ def test_hosted_parallel_example_rejects_an_undersized_slot_before_sending(tmp_p
 
     error = "context slot holds 65,536 tokens; StateFrame needs 262,144 per slot"
     with pytest.raises(AssertionError, match=error):
-        sweep(ROOT, tmp_path, cases=(documented_default,))
+        sweep(ROOT, tmp_path, cases=(documented_default,), offline=True)
 
     [endpoint] = observed
     assert endpoint.requests == ()

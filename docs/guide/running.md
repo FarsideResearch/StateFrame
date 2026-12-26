@@ -116,6 +116,12 @@ Task file-scope rules also recognize these closed gerund forms: `editing only PA
 - `--instructions[=FILE]`: project instructions, off by default. With no value, the repository's `AGENTS.md`, else `CLAUDE.md`; with a value, that file. `--no-instructions` states the default explicitly. See [Project instructions](#project-instructions).
 - On `resume`, `--replay-external` explicitly repeats recorded external operations before continuing.
 
+## Inputs used by visible checks
+
+Suppose a pytest check reads `expected.txt` to compare it with the program's output. Changing the expected text could make a broken program pass. When StateFrame pins that file as an input, an incomplete run that changes or removes it leaves the entire change for review, even if the final check passes. Look for `in_place_skipped` in `summary.json` and inspect `final.diff` in the run directory.
+
+The distinction matters for mutations. A grant such as `--mutation-write expected.txt` lets a unit propose a change. If the task actually calls for updating that file, include it in the product edit scope with `--edit expected.txt` when starting the run. List any other files that need edits too. Test protection still applies.
+
 ## Applying checked work after a no-progress stop
 
 By default a run stops as `STALLED` after 40 main model requests that change no product file and turn no check newly red. A change made earlier in that run may already pass. StateFrame can apply it when all of these are true:

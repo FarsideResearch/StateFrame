@@ -1,1 +1,41 @@
-{"model":"scripted","steps":[{"tool":"shell","arguments":{"command":"pip install --no-index --no-build-isolation ./localpkg && python -c 'import localpkg; print(localpkg.VALUE)'"}},{"tool":"run_tests","required":false,"arguments":{"target":"tests/test_localpkg.py"}},{"tool":"done","arguments":{"summary":"Installed and verified the local package."}}],"tokenize":{"mode":"ok"}}
+{
+  "model": "scripted",
+  "steps": [
+    {
+      "tool": "shell",
+      "arguments": {
+        "command": "pip install --disable-pip-version-check --no-index --no-build-isolation ./localpkg && python -c 'import localpkg; print(localpkg.VALUE)'"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "app.py"
+      }
+    },
+    {
+      "tool": "str_replace",
+      "arguments": {
+        "path": "app.py",
+        "old_str": "VALUE = \"install fixture\"",
+        "new_str": "from localpkg import VALUE"
+      }
+    },
+    {
+      "tool": "run_tests",
+      "required": false,
+      "arguments": {
+        "target": "tests/test_localpkg.py"
+      }
+    },
+    {
+      "tool": "done",
+      "arguments": {
+        "summary": "Installed and verified the local package."
+      }
+    }
+  ],
+  "tokenize": {
+    "mode": "ok"
+  }
+}

@@ -73,12 +73,15 @@ def test_u5_formatter_effect_invalidates_prior_read(tmp_path):
 def test_u6_local_install_is_used_by_shell_and_engine_checks(tmp_path, clean_test_environment):
     python = clean_test_environment(tmp_path / "test-env")
     case = run_case(tmp_path, "install.script.json", repo_name="install_repo",
+                    task="Install localpkg from this repository and import its VALUE in app.py.",
                     flags=("--shell-network", "full", "--test-python", str(python)))
     case.assert_reply("environment changed:")
     case.assert_reply("installed")
     assert case.summary is not None and case.summary["succeeded"] is True, case.summary
     assert case.summary["tests_after"]["passed"] is True
     assert str(case.run_dir / "env/bin/python") in case.summary["tests_after"]["command"]
+    assert case.summary["files_changed"] == ["app.py"]
+    assert "from localpkg import VALUE" in case.diff
     # Finished-run retention replaces env/ with its manifest; the local install must be recorded there.
     assert not (case.run_dir / "env").exists()
     manifest = json.loads((case.run_dir / "env-manifest.json").read_text())

@@ -162,6 +162,10 @@ Long runs can stop during request preparation, recovery or submission in the fol
 
 ## In-place delivery while the repository is being edited
 
+StateFrame can identify some [inputs used by visible pytest checks](docs/guide/running.md#inputs-used-by-visible-checks) from the check source and others only when a test reads them. This protection depends on the selected tests and the paths they exercise. Before applying incomplete work, StateFrame may need to collect tests again or run selected checks against the original and proposed files. If it cannot verify the inputs in time, the work stays in the run directory.
+
+The Python file audit can miss reads made by a separate program. If test collection both reads and writes a file, a read observed only on the proposed version does not by itself mark that file as a protected input. An input pinned at the start stays protected.
+
 New runs with `--apply-changes`, `--in-place` or a saved `apply_changes = true` can write files and exit with status 1. If your automation assumes an incomplete exit leaves the repository untouched, add `--on-incomplete review` or save `on_incomplete = "review"` in the `[editing]` section of your user configuration. Inspect `summary.json` for `applied_incomplete` and the paths in `applied_in_place`. A passing check can miss a requirement. Review the changes before relying on them.
 
 A no-progress stop has extra conditions. It can write only for pytest runs, after the engine exits normally, with a complete record of the original tests and a fresh passing check on the exact files to be written. Other `STALLED` stops, such as repeated unchanged reads, leave your repository alone. So do stops where the engine was killed. If the run edited, removed or weakened an original test, the work is saved for review, whatever `--protect-tests` is set to.

@@ -417,6 +417,7 @@ _VISIBLE_INPUT_AUDIT = r"""
 accesses = {}
 active_node = [None]
 collection_accesses = {"read": [], "write": []}
+workspace_root = os.path.realpath(os.getcwd())
 
 def record_open(event, args):
     if event != "open" or not args:
@@ -427,7 +428,7 @@ def record_open(event, args):
     try:
         raw = os.fsdecode(value)
         absolute = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw))
-        relative = os.path.relpath(absolute, os.getcwd()).replace(os.sep, "/")
+        relative = os.path.relpath(absolute, workspace_root).replace(os.sep, "/")
         if relative == ".." or relative.startswith("../"):
             return
         mode = str(args[1] or "") if len(args) > 1 else ""
@@ -893,6 +894,54 @@ def pytest_sessionstart(session):
 """
 
 
+def nearest_pytest_config_args(root, targets) -> list[str]:
+    """Return ["-c", cfg, "--rootdir", dir] for the nearest project pytest config of the targets.
+
+    Real repositories keep pytest config in a subproject (e.g. backend/pytest.ini sets
+    pythonpath); running from the repo root without it makes conftest imports fail
+    (pytest exit 4). 10-03: every sample project bug-replay check died this way. This mirrors
+    `cd backend && pytest`: walk up from each target to `root`, first config wins.
+    Returns [] when the repo root already has a config, targets disagree, or none found.
+    """
+    root = Path(root).resolve()
+
+    def _has_pytest_config(directory: Path) -> Path | None:
+        ini = directory / "pytest.ini"
+        if ini.is_file():
+            return ini
+        pyproject = directory / "pyproject.toml"
+        try:
+            if pyproject.is_file() and "[tool.pytest.ini_options]" in pyproject.read_text(
+                    encoding="utf-8", errors="replace"):
+                return pyproject
+        except OSError:
+            return None
+        return None
+
+    if _has_pytest_config(root) is not None:
+        return []
+    found: set[Path] = set()
+    for target in targets or ():
+        rel = str(target).split("::", 1)[0]
+        if not rel:
+            continue
+        current = (root / rel).resolve().parent
+        try:
+            current.relative_to(root)
+        except ValueError:
+            continue
+        while current != root:
+            config = _has_pytest_config(current)
+            if config is not None:
+                found.add(config)
+                break
+            current = current.parent
+    if len(found) != 1:
+        return []
+    config = found.pop()
+    return ["-c", str(config), "--rootdir", str(config.parent)]
+
+
 def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=None,
                        api_sites=None, overlays=None, collection_args=None, pytest_args=(),
                        ignore_selection_filters=False, original_tests=None):
@@ -901,7 +950,6 @@ def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=
     from kernel_execution_policy import ExecutionPolicyError, run_sandboxed
     from kernel_original_tests import original_test_integrity, overlay_original_tests, write_check_source
     from kernel_test_python import selected_test_python
-    from probes.react_repair import _nearest_pytest_config_args
 
     with tempfile.TemporaryDirectory(prefix="visible-cases-", dir=workspace.parent) as tmp:
         root = Path(tmp) / "repo"
@@ -922,7 +970,7 @@ def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=
         scratch.mkdir()
         report = scratch / "receipt.json"
         settings = scratch / "selection.json"
-        config_args = _nearest_pytest_config_args(root, selectors)
+        config_args = nearest_pytest_config_args(root, selectors)
         if ignore_selection_filters:
             config_args = _without_pytest_selection_filters(config_args)
             pytest_args = _without_pytest_selection_filters(pytest_args)
@@ -1382,17 +1430,22 @@ def _literal_reads(source):
     return frozenset(found)
 
 
-def _case_literal_inputs(root, nodes, sources, fixtures):
+def _case_literal_inputs(root, nodes, sources, fixtures, *, source_cache=None):
     """Resolve literal read paths in tests/fixtures to task-start workspace files."""
     candidates = set()
+    cache = {} if source_cache is None else source_cache
     for node in nodes:
         paths = (node.partition("::")[0], *fixtures.get(node, ()))
         for relative in paths:
             source = sources.get(relative)
             if source is None:
-                try:
-                    source = (root / relative).read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
+                if relative not in cache:
+                    try:
+                        cache[relative] = (root / relative).read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        cache[relative] = None
+                source = cache[relative]
+                if source is None:
                     continue
             candidates |= _literal_reads(source)
     result = set()
@@ -1709,6 +1762,58 @@ class VisibleCases:
         except (OSError, ValueError, configparser.Error, AttributeError, TypeError, EffectError, RecursionError):
             return False
 
+    def _changed_pinned_input(self, hashes, paths_to_check=None):
+        for node in self.nodes:
+            case_inputs = self.case_inputs.get(node, ())
+            paths = (node.partition("::")[0], *self.fixtures.get(node, ()), *case_inputs)
+            for path in paths:
+                if paths_to_check is not None and path not in paths_to_check:
+                    continue
+                if path in self.product_paths and path in case_inputs:
+                    continue
+                if path in self.inputs and hashes.get(path) != self.inputs[path]:
+                    return node, path
+        return None
+
+    def _run_cases(self, manifest, overlays, **integrity):
+        # Use the original collection scope. A changed -k, plugin or
+        # parameter list must not turn an empty selection into green.
+        api_only = [node for node in self.nodes
+                    if any(_case_matches(node, api_node) and any(site[4] for site in sites)
+                           for api_node, sites in self.api.items())
+                    and not any(_case_matches(node, selector) for selector in self.designated)]
+        ordinary = [node for node in self.nodes if node not in api_only]
+        collected, phases, calls, accesses = [], {}, {}, {}
+        collection_inputs = set()
+        for targets, ignore_filters in ((ordinary, False), (api_only, True)):
+            if not targets:
+                continue
+            observed, current_phases, current_calls, _, current_accesses = run_visible_pytest(
+                self.root, manifest, sorted(set(targets)), pinned=targets,
+                api_sites=self.api, overlays=overlays, pytest_args=self.pytest_args,
+                collection_args=_pytest_selection_options(self.selection_args),
+                ignore_selection_filters=ignore_filters, **integrity)
+            collected.extend(observed)
+            phases.update(current_phases)
+            calls.update(current_calls)
+            accesses.update(current_accesses)
+            writes = current_accesses.get("__collection__", {}).get("write", ())
+            collection_inputs.update(_collection_input_paths(current_accesses).difference(writes))
+        return sorted(set(collected)), phases, calls, accesses, collection_inputs
+
+    def _observed_case_inputs(self, nodes, accesses):
+        for node in nodes:
+            access = accesses.get(node, {})
+            for path in sorted(set(access.get("read", ())) - set(access.get("write", ()))):
+                if path in self.inputs and path not in self.product_paths and not path.endswith(".py"):
+                    yield node, path
+
+    @staticmethod
+    def _pinned_input_detail(node, path, hashes):
+        change = "edited" if path in hashes else "deleted"
+        return (f"{node}: pinned input {path} was {change}. "
+                "Restore the original input and rerun the test before submitting.")
+
     def _evaluate(self, manifest, hashes, overlays, *, edited=(), contested=None, original_tests=None):
         integrity = {"original_tests": original_tests} if original_tests else {}
         if self.pin_error and not self.inputs:
@@ -1718,47 +1823,10 @@ class VisibleCases:
                 self._resolve_designation(manifest, hashes, overlays, **integrity)
             except (OSError, ValueError) as error:
                 return f"unverified — {self.nodes[0]}: {_stable_visible_detail(error, self.root)}", set()
-        for node in self.nodes:
-            paths = (node.partition("::")[0], *self.fixtures.get(node, ()),
-                     *self.case_inputs.get(node, ()))
-            for path in paths:
-                if path in self.product_paths and path in self.case_inputs.get(node, ()):
-                    continue
-                if path in self.inputs and hashes.get(path) != self.inputs[path]:
-                    change = "edited" if path in hashes else "deleted"
-                    return (f"{node}: pinned input {path} was {change}. "
-                            "Restore the original input and rerun the test before submitting."), set()
+        if conflict := self._changed_pinned_input(hashes):
+            return self._pinned_input_detail(*conflict, hashes), set()
         try:
-            # Use the original collection scope. A changed -k, plugin or
-            # parameter list must not turn an empty selection into green.
-            api_only = [node for node in self.nodes
-                        if any(_case_matches(node, api_node) and any(site[4] for site in sites)
-                               for api_node, sites in self.api.items())
-                        and not any(_case_matches(node, selector) for selector in self.designated)]
-            ordinary = [node for node in self.nodes if node not in api_only]
-            collected, phases, calls, accesses = [], {}, {}, {}
-            if ordinary:
-                result = run_visible_pytest(
-                    self.root, manifest, sorted(set(ordinary)), pinned=ordinary,
-                    api_sites=self.api, overlays=overlays, pytest_args=self.pytest_args,
-                    collection_args=_pytest_selection_options(self.selection_args), **integrity)
-                observed, current_phases, current_calls, _, current_accesses = result
-                collected.extend(observed)
-                phases.update(current_phases)
-                calls.update(current_calls)
-                accesses.update(current_accesses)
-            if api_only:
-                result = run_visible_pytest(
-                    self.root, manifest, sorted(set(api_only)), pinned=api_only,
-                    api_sites=self.api, overlays=overlays, pytest_args=self.pytest_args,
-                    collection_args=_pytest_selection_options(self.selection_args), ignore_selection_filters=True,
-                    **integrity)
-                observed, current_phases, current_calls, _, current_accesses = result
-                collected.extend(observed)
-                phases.update(current_phases)
-                calls.update(current_calls)
-                accesses.update(current_accesses)
-            collected = sorted(set(collected))
+            collected, phases, calls, accesses, _ = self._run_cases(manifest, overlays, **integrity)
         except (OSError, ValueError) as error:
             return f"unverified — {self.nodes[0]}: {_stable_visible_detail(error, self.root)}", set()
         observed_inputs = set()
@@ -1770,18 +1838,11 @@ class VisibleCases:
                 return (f"{selector} was deselected. Restore its selection and rerun it before submitting.",
                         observed_inputs)
             by_node[selector] = actual
-        for selector, actual_nodes in by_node.items():
-            for node in actual_nodes:
-                access = accesses.get(node, {})
-                reads = set(access.get("read", ()))
-                writes = set(access.get("write", ()))
-                for path in reads - writes:
-                    if path in self.inputs and path not in self.product_paths and not path.endswith(".py"):
-                        observed_inputs.add(path)
-                        if hashes.get(path) != self.inputs[path]:
-                            change = "edited" if path in hashes else "deleted"
-                            return (f"{node}: pinned input {path} was {change}. "
-                                    "Restore the original input and rerun the test before submitting."), observed_inputs
+        for actual_nodes in by_node.values():
+            for node, path in self._observed_case_inputs(actual_nodes, accesses):
+                observed_inputs.add(path)
+                if hashes.get(path) != self.inputs[path]:
+                    return self._pinned_input_detail(node, path, hashes), observed_inputs
         unverified = ""
         failed_nodes = set()
         refusal = ""
@@ -1945,7 +2006,8 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
     fixture_map = {node: _case_fixture_paths(root, node, fixtures.get(node, ()))
                    for node in nodes}
     product_paths = _declared_product_paths(row)
-    case_inputs = {node: sorted(_case_literal_inputs(root, (node,), source_map, fixture_map)
+    source_cache = {}
+    case_inputs = {node: sorted(_case_literal_inputs(root, (node,), source_map, fixture_map, source_cache=source_cache)
                                 | collection_inputs)
                    for node in nodes}
     gate = VisibleCases(root, tuple(sorted(nodes)), hashes, api, tuple(sorted(designated)), reason,
@@ -1960,3 +2022,47 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
                     *gate.case_inputs.get(node, ()))}
                 for node in gate.nodes}
         journal.emit("visible_cases_pinned", cases=pins, dispatch=False)
+
+
+def changed_delivery_input(parent, candidate, row, changed_paths):
+    """Find a changed task-start input without relying on a model calling done."""
+    from types import SimpleNamespace
+
+    runtime = SimpleNamespace()
+    pin_visible_cases(runtime, parent, row, original_test_paths=row.get("test_file_paths", ()))
+    cases = getattr(runtime, "_visible_cases", None)
+    if cases is None:
+        return None
+    if cases.pin_error and not cases.inputs:
+        raise ValueError("could not establish the original visible check inputs")
+    cases.root = candidate
+    manifest = _visible_manifest(candidate)
+    hashes = _hashes(manifest)
+    paths_to_check = set(changed_paths)
+    original_selection_ready = not cases.pin_error
+    if cases.retry_sources is not None:
+        cases._resolve_designation(manifest, hashes, {})
+    if conflict := cases._changed_pinned_input(hashes, paths_to_check):
+        return conflict[1]
+    # Python modules can be pinned as tests or fixtures, above. Other inputs
+    # can also become known only when a visible case actually opens a file.
+    paths_to_check = {path for path in paths_to_check
+                      if path in cases.inputs and path not in cases.product_paths
+                      and not path.endswith(".py")}
+    if not paths_to_check:
+        return None
+    # An edit can change which input is selected. Preserve an input read
+    # only by the task-start cases as well as one read by the candidate.
+    roots = (candidate, parent) if original_selection_ready else (candidate,)
+    for root in roots:
+        cases.root = root
+        checked_manifest = manifest if root == candidate else _visible_manifest(root)
+        collected, _, _, accesses, collection_inputs = cases._run_cases(checked_manifest, {})
+        if any(not any(_case_matches(node, selector) for node in collected) for selector in cases.nodes):
+            raise ValueError("could not establish the original visible check selection")
+        if changed_collection_inputs := paths_to_check & collection_inputs:
+            return min(changed_collection_inputs)
+        for _, path in cases._observed_case_inputs(collected, accesses):
+            if path in paths_to_check:
+                return path
+    return None

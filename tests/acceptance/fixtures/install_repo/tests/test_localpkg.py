@@ -6,3 +6,9 @@ class InstallTest(unittest.TestCase):
         import localpkg
 
         self.assertEqual(localpkg.VALUE, "installed")
+
+    def test_app_uses_the_local_package(self):
+        import app
+        import localpkg
+
+        self.assertEqual(app.VALUE, localpkg.VALUE)

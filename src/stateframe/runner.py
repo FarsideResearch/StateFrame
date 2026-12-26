@@ -75,6 +75,8 @@ from .delivery_verification import matches_retained_delivery as _matches_retaine
 from .delivery_verification import prior_incomplete_context as _prior_incomplete_context
 from .delivery_verification import retained_delivery_files as _retained_delivery_files
 from .delivery_verification import unapplied_reason as _unapplied_reason
+from .delivery_verification import visible_input_apply_refusal as _visible_input_apply_refusal
+from .delivery_verification import visible_input_check_row as _visible_input_check_row
 
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
@@ -7952,6 +7954,32 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         )
         if not refusal and options.runner_kind == "pytest" and not pytest_inventory:
             refusal = "the final check did not preserve the original pytest selection"
+        if (not refusal and options.runner_kind == "pytest"
+                and str(environment.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off")).strip().lower() == "on"):
+            deadline = (_delivery_deadline(options) if child_exit == 124 and _stopped_stalled(options)
+                        else options._deadline)
+
+            def verify_inputs(parent: Path, changes: tuple[str, ...]) -> dict[str, object]:
+                return outer_checks.run(
+                    test_cmd, work.copy, python=_tests_python(options),
+                    deadline=deadline, test_env=options.test_env, test_python=_outer_test_python(options),
+                    pytest_plugins=options.pytest_plugins, check_settings=check_settings,
+                    execution_boundary=execution_boundary,
+                    visible_inputs={
+                        "parent": str(parent), "changed_paths": changes,
+                        "row": _visible_input_check_row(row, protected_test_hashes or {}),
+                    },
+                )
+
+            try:
+                refusal = _visible_input_apply_refusal(work, candidate_file_digests, verify_inputs)
+            except outer_checks.CheckCleanupError as error:
+                raise _cleanup_refusal(
+                    CheckCleanupUnverified("visible input check containment unverified"),
+                    run_dir, options.repo, submitted=False, undelivered=sentence,
+                ) from error
+            except (OSError, outer_checks.OuterCheckError):
+                refusal = "the original visible check inputs could not be verified"
         if refusal:
             summary["in_place_skipped"] = f"incomplete candidate saved for review: {refusal}"
         else:

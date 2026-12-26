@@ -140,7 +140,8 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
         protected_test_hashes: dict[str, str] | None = None,
         original_test_parent: Path | None = None,
         execution_boundary: dict[str, object] | None = None,
-        check_tool_root: str | None = None) -> dict[str, object]:
+        check_tool_root: str | None = None,
+        visible_inputs: dict[str, object] | None = None) -> dict[str, object]:
     """Copy and check with progress supervision and bounded IPC.
 
     ``timeout_s`` selects inactivity, not total lifetime. Only an explicit
@@ -180,6 +181,8 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
             spec["require_test_calls"] = True
     if check_tool_root:
         spec["check_tool_root"] = check_tool_root
+    if visible_inputs is not None:
+        spec["visible_inputs"] = visible_inputs
     from .engine.kernel_safe_paths import container_active
     boundary_record = execution_boundary
     if boundary_record is None and container_active():
@@ -636,6 +639,7 @@ def _helper() -> int:
     _select_check_limits(spec)
     original_spawn = policy.sandboxed_popen
     original_kill_group = policy._kill_group
+    original_run = policy.run_sandboxed
     required_report_path = None
     required_report = {"complete": False, "outcomes": {}}
     required_report_reason = "pytest report was not produced"
@@ -654,6 +658,21 @@ def _helper() -> int:
             process_cleaned = True
         return cleaned
 
+    def tracked_run(*args, **kwargs):
+        nonlocal process_cleaned
+        result = original_run(*args, **kwargs)
+        process_cleaned = process_cleaned or (result.process_group_killed and spawned is not None
+                                              and getattr(spawned, "returncode", None) is not None)
+        return result
+
+    def run_visible_check(*args, **kwargs):
+        if spawned is not None and not process_cleaned:
+            raise OuterCheckError("containment unverified: prior visible check cleanup")
+        result = tracked_run(*args, **kwargs)
+        if result.cleanup_finding or (spawned is not None and not process_cleaned):
+            raise OuterCheckError("containment unverified: visible check cleanup")
+        return result
+
     def stop(signum, frame):
         raise InterruptedError("outer check cancelled by parent")
 
@@ -662,6 +681,17 @@ def _helper() -> int:
         policy.sandboxed_popen = tracked_spawn
         policy._kill_group = tracked_kill_group
         policy.require_capabilities()
+        if visible_inputs := spec.get("visible_inputs"):
+            # The proof uses the installed runner's workcopy rules under -I.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from kernel_required_tests import changed_delivery_input
+
+            policy.run_sandboxed = run_visible_check
+            path = changed_delivery_input(
+                Path(visible_inputs["parent"]), Path(spec["cwd"]),
+                visible_inputs["row"], visible_inputs["changed_paths"])
+            print(json.dumps({"result": {"changed_visible_input": path}}), flush=True)
+            return 0
         scratch = tempfile.TemporaryDirectory(prefix="stateframe-tests-", dir=Path(spec["cwd"]).parent)
         copy = Path(scratch.name) / "repo"
         def copy_file(source, destination):
@@ -710,15 +740,13 @@ def _helper() -> int:
         if spec.get("deadline") is not None and time.monotonic() >= spec["deadline"]:
             raise OuterCheckError("run deadline exhausted copying outer check")
         for attempt in range(SANDBOX_FORK_RETRIES + 1):
-            result = policy.run_sandboxed(check_command, copy,
-                                          env=env, timeout=None, check_watchdog=watchdog_config,
-                                          cpu_seconds=spec.get("cpu_seconds"),
-                                          output_limit=OUTPUT_LIMIT,
-                                          generic_check=spec["runner_kind"] == "generic",
-                                          **({"check_tool_root": spec["check_tool_root"]}
-                                             if spec.get("check_tool_root") else {}))
-            process_cleaned = process_cleaned or (result.process_group_killed and spawned is not None
-                                                  and getattr(spawned, "returncode", None) is not None)
+            result = tracked_run(check_command, copy,
+                                 env=env, timeout=None, check_watchdog=watchdog_config,
+                                 cpu_seconds=spec.get("cpu_seconds"),
+                                 output_limit=OUTPUT_LIMIT,
+                                 generic_check=spec["runner_kind"] == "generic",
+                                 **({"check_tool_root": spec["check_tool_root"]}
+                                    if spec.get("check_tool_root") else {}))
             execution_stop = validate_execution_stop(getattr(result, "execution_stop", None))
             if execution_stop is not None:
                 break
@@ -816,6 +844,7 @@ def _helper() -> int:
             f"; the check itself had ended with exit {ended}" if ended is not None else "")}), flush=True)
         return 2
     finally:
+        policy.run_sandboxed = original_run
         policy.sandboxed_popen = original_spawn
         policy._kill_group = original_kill_group
         def cleanup_timeout(_signum, _frame):

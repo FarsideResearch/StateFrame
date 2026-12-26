@@ -14,6 +14,7 @@ from pathlib import Path
 
 from _journal import measurement_events, measurement_journal_paths
 from engine_run import EngineProcess, run_monitored, start_monitored
+from fixtures.offline_wheelhouse import core_install_args
 from fixtures.process_signals import signal_run_owned
 
 from stateframe.engine.kernel_parallel_records import ParallelResult
@@ -37,20 +38,18 @@ def _clean_environment(*, home: Path | None = None) -> dict[str, str]:
     return environment
 
 
-def create_engine_venv(destination: Path) -> Path:
-    if not REQUIREMENTS.is_file():
+def create_engine_venv(destination: Path, *, offline: bool = False) -> Path:
+    if not offline and not REQUIREMENTS.is_file():
         raise AssertionError(f"locked E2E requirements are missing: {REQUIREMENTS}")
+    dependencies = core_install_args(ROOT) if offline else ["-r", str(REQUIREMENTS)]
     created = subprocess.run([sys.executable, "-I", "-m", "venv", str(destination)],
                              capture_output=True, text=True, timeout=90, check=False)
     assert created.returncode == 0, created.stdout + created.stderr
     python = destination / "bin" / "python"
     environment = _clean_environment()
-    for command in (
-        [str(python), "-I", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--no-input",
-         "--no-build-isolation", "--no-deps", str(ROOT)],
-        [str(python), "-I", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--no-input",
-         "-r", str(REQUIREMENTS)],
-    ):
+    pip = [str(python), "-I", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--no-input"]
+    package = [*(["--no-index"] if offline else []), "--no-build-isolation", "--no-deps", str(ROOT)]
+    for command in ([*pip, *package], [*pip, *dependencies]):
         completed = subprocess.run(command, env=environment, capture_output=True, text=True,
                                    timeout=300, check=False)
         assert completed.returncode == 0, completed.stdout + completed.stderr
