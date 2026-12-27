@@ -209,6 +209,8 @@ When a pytest failure points to a function in the target file, StateFrame can sh
 
 For coding tasks with multiple requirements and pytest, StateFrame can ask the configured model to write additional acceptance tests called witnesses. The author receives the brief and public API signatures, including declared Python input types. A recognized dataclass property appears as an attribute such as `invoice.total`. Calling `invoice.total()` would try to call its value.
 
+A refused behavior witness earns no verification credit. The reply gives the reason and leaves the clause ID field empty if including the submitted ID would make the reply too long. [Refusal details](docs/guide/running.md#common-flags)
+
 The default hosted profile also gives requirement extraction and witness authoring selected text from the documents the task names and the top-level README. For example, naming `docs/limits.md` puts it ahead of the README in the reading budget. The run journal records which files fit. Review can miss a rule even when the document was included.
 
 If the same rule appears under both Imports and Exports, a check of Imports alone can leave Exports untested. StateFrame tracks the two sources separately when it can locate both. The model can see the sentence once with both locations.

@@ -56,6 +56,8 @@ The older `STATEFRAME_FRESH_EYES` option added one model call at the first compl
 
 ## Specification extraction and witness execution
 
+A refused behavior witness does not verify the clause. The reply carries the reason code. If including the submitted clause ID would make the reply too long, its field is empty. The run journal keeps the submitted ID and records settlement when enabled.
+
 The generated async check reader skips an explicit source encoding declaration, a byte order mark or an ambiguous encoding comment at the start of a file. Ordinary uses of `encoding` in code and docstrings are allowed.
 
 StateFrame recognizes a limited form of [generated async check](docs/guide/tools.md#generated-checks-with-async-helpers). It requires one test, a direct `asyncio.run` call and an unambiguous public function in a simple Python module. Custom test collection, competing imports, conditional calls and scheduled tasks can prevent recognition. If the reviewer is unavailable, lacks capacity or cannot confirm the assertion, StateFrame omits this additional check. A reviewer can still approve a mistaken expectation.

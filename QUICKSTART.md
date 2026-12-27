@@ -81,6 +81,13 @@ The run records the results
 of any witness checks it generated during verification. A witness failure
 can include the file and line reached by the check.
 
+If StateFrame refuses a behavior probe with `UNRUNNABLE`, read the reason in
+the reply. The probe did not run. Use a project test or a manual check to
+verify the affected requirement before applying the result. If the clause ID
+field in the reply is empty, find the submitted ID in the
+`behavior_witness_unrunnable` entry of the
+[run journal](docs/guide/storage.md#what-a-run-stores).
+
 If you use [`predict`](docs/guide/tools.md#interpreting-a-prediction), review the
 selected test result and the requirement list separately. An `UNPROBED` item
 still needs its own evidence, even when the selected tests pass.

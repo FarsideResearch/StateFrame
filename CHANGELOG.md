@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.57 (2026-12-27)
+
+- **Behavior witness refusals report the decision.** A refused probe reply gives the reason and unrun status. If including the submitted clause ID would make the reply too long, its field is empty. The run journal keeps the submitted ID and records settlement when enabled.
+
 ## 0.12.56 (2026-12-26)
 
 - **Repeated requirements keep their separate sources.** When two parts of a specification used the same sentence, StateFrame could merge the requirements and treat one result as satisfying both. The hosted profile now keeps separately located copies distinct. If a quote could come from several places, it leaves the match open.
