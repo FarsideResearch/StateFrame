@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.58 (2026-12-27)
+
+- **Keep explicit file edits visible at submission.** When a single sentence names an existing file and asks for a separate Python behavior change, StateFrame can still flag the file as unchanged. The check requires a unique editable definition in a different file and leaves ambiguous joined requests unbound.
+
 ## 0.12.57 (2026-12-27)
 
 - **Behavior witness refusals report the decision.** A refused probe reply gives the reason and unrun status. If including the submitted clause ID would make the reply too long, its field is empty. The run journal keeps the submitted ID and records settlement when enabled.

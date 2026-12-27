@@ -2023,9 +2023,77 @@ def _bind_partial_done_coverage(runtime, root, parent, fileset, row, *, fresh_wo
         if path not in widened and path not in public_overlays and frame_source_path_allowed(path)
     }
     original_public_files = read_sources(parent, tuple(public_overlays))
-    parent_paths = source_paths(parent) | materialized_parent.keys() | public_overlays.keys()
+    original_paths = source_paths(parent)
+    parent_paths = original_paths | materialized_parent.keys() | public_overlays.keys()
     ordered_parent_paths = tuple(sorted(parent_paths))
-    contract = compile_contract(brief, excluded_paths=excluded, known_paths=ordered_parent_paths)
+
+    def independent_edit(path: str, name: str, allow_quoted_method: bool) -> bool:
+        from unicodedata import normalize
+
+        from kernel_crossfile_extract import has_module_import_or_assignment
+        from kernel_edit_affordance import is_compact, path_editable
+        from kernel_edit_source_batch import task_scope_refusal
+        from kernel_green_lock import is_product_path
+        from kernel_parse_cache import parse
+        from kernel_public_localization import public_path
+        from kernel_stub_gate import _definitions_in_scope
+
+        # The inventory includes read-only context. Only use declared parent
+        # sources, never worker edits, to distinguish a separate behavior.
+        scope = getattr(runtime, "edit_contract", None)
+        authority = scope.get("edit_authority", scope) if isinstance(scope, Mapping) else scope
+        hooks = getattr(runtime, "_hook_wiring", None)
+
+        def editable(relative: str) -> bool:
+            return (relative in original_paths and relative in materialized_parent
+                    and relative not in excluded and is_product_path(relative) and bool(public_path(relative))
+                    and _row_is_product_path(relative, row)
+                    and not task_scope_refusal(relative, row.get("task_file_scope"))
+                    and (scope is None or path_editable(authority, relative, row=row))
+                    and (hooks is None or not hooks.protected(root / relative)))
+
+        name = normalize("NFKC", name)
+        name_key = name.casefold()
+        if (not editable(path) or row.get("scope_source") == "discovery" or is_compact(len(parent_paths))
+                or sum(map(len, materialized_parent.values())) > 256 * 1024
+                or any(name_key in p.casefold().split("/") for p in parent_paths)):
+            return False
+        modules = tuple(module for module in ordered_parent_paths
+                        if module in original_paths and module.endswith(".py") and module not in excluded
+                        and is_product_path(module) and public_path(module))
+        # A scoped row may omit a public namesake. Without its declared text
+        # we cannot establish uniqueness, and must not read outside the row.
+        if not set(modules).issubset(materialized_parent):
+            return False
+        owners: list[tuple[str, bool]] = []
+        for module in modules:
+            source = materialized_parent[module]
+            if name not in source and (source.isascii() or name not in normalize("NFKC", source)):
+                continue
+            try:
+                body = parse(source, filename=module).body
+                # A competing static binding cannot establish an independent definition.
+                if has_module_import_or_assignment(body, name):
+                    return False
+                # A conditional declaration can compete, but cannot establish
+                # an unconditional owner. Do not descend into nested functions.
+                for node in _definitions_in_scope(body):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                        owners.append((module, node in body))
+                    elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                        owners.extend((module, allow_quoted_method and node in body and member in node.body)
+                                      for member in _definitions_in_scope(node.body)
+                                      if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                      and member.name == name)
+            except (SyntaxError, ValueError, RecursionError, OverflowError):
+                return False
+        if len(owners) != 1:
+            return False
+        owner, is_explicit = owners[0]
+        return is_explicit and owner != path and editable(owner)
+
+    contract = compile_contract(brief, excluded_paths=excluded, known_paths=ordered_parent_paths,
+                                independent_edit=independent_edit)
     runtime._partial_done_read_only = not contract.changes and explicitly_read_only(brief, parent_paths)
     if runtime._partial_done_read_only:
         return

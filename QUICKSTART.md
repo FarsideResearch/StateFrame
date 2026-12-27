@@ -62,6 +62,8 @@ apply verified work, including a checked partial result on an eligible early sto
 For completed submissions only, add `--on-incomplete review`.
 These options also cover a pytest run that stops for lack of progress or because a test process hit its memory limit. If nothing was applied, check `in_place_skipped` in `summary.json`. For example, a passing change to a [pinned check input](docs/guide/running.md#inputs-used-by-visible-checks) stays in the run directory for review.
 
+When an edit to a particular file is required, name it separately from what the code should do. For example, write “Update `headline.py`. Change `total_with_tax` to include tax.” If either edit is optional or needs approval, spell that out. Review the [submission coverage guidance](docs/guide/running.md#closing-check-requirement-recheck) before relying on a missing-file notice.
+
 To lock every original test for the whole run as well:
 
 ```bash

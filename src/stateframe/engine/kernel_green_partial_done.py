@@ -7,11 +7,11 @@ import os
 import re
 import stat
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from kernel_obligation_seed import SourceSpan, extract_obligations
+from kernel_obligation_seed import MAX_OBLIGATION_TEXT, SourceSpan, extract_obligations
 from kernel_sentence_boundaries import sentence_ranges
 
 from stateframe.workcopy import _ignored, frame_source_path_allowed
@@ -44,6 +44,30 @@ _FILE_PURPOSE = re.compile(r"\s+(?:to|with)\s+", re.I)
 _PURPOSE = re.compile(r"\s+to\s+", re.I)
 _AND = re.compile(r"(?:,\s*|\s+)and\s+(?:then\s+|also\s+)?", re.IGNORECASE)
 _CODE_PURPOSE = re.compile(r"\s+to\s+(?:return|raise)\b", re.I)
+_SYMBOL_EDIT = re.compile(
+    r"(?:update|modify|fix|change)\s+(?P<label>(?:the\s+)?function\s+)?"
+    r"(?P<target>`[^\W\d]\w*`|[^\W\d]\w*)(?=\s)", re.IGNORECASE,
+)
+_BEHAVIOR_PURPOSE = re.compile(
+    r"\s+to\s+(?:accept|allow|apply|combine|compute|convert|emit|filter|format|handle|include|keep|"
+    r"merge|normalize|parse|preserve|raise|reject|require|retain|return|sort|split|strip|support|validate)"
+    # A scalar or short noun phrase can specify the behavior directly. An
+    # adjunct can qualify either command, so it supplies no independence proof.
+    r"(?P<object>\s+(?:[0-9]+|(?:(?:the|a|an)\s+)?[a-z]+(?:\s+[a-z]+)?))",
+    re.IGNORECASE,
+)
+_QUALIFIED_PURPOSE = re.compile(
+    r"\b(?:and|or|not|no|never|only|without|instead|if|unless|when|whenever|where|as|depending|"
+    r"provided|assuming|given|subject|pending|approval|permission|except|optional|optionally|maybe|"
+    r"should|would|could|must|might|may|otherwise|whether|once|contingent|conditionally|"
+    # Uncertainty and provisional intent.
+    r"perhaps|possibly|tentatively|provisionally|"
+    # Preferences and alternatives.
+    r"ideally|preferably|hopefully|alternatively|"
+    r"before|after|during|until|then|on|upon|at|in|of|to|with|by|for|from|under|via|"
+    r"examples?|docs?|documentation|docstrings?|comments?|files?|behaviou?r|intact|unchanged)\b",
+    re.IGNORECASE,
+)
 _RETURN_VALUE = re.compile(r"\s+to\s+return\s+(?:[-+]?\d+(?:\.\d+)?|\0+)\s*", re.I)
 _ALTERNATIVE = re.compile(r"\bor\b", re.I)
 _SEMICOLON_ALTERNATIVE = re.compile(r";\s*(?:or|alternatively)\b", re.I)
@@ -466,8 +490,31 @@ def _bind_directive(text: str, clause_id: str, span: SourceSpan, excluded: froze
     return tuple(Change(clause_id, span, operation, path) for path in dict.fromkeys(paths))
 
 
+def _leading_edit(text: str, known: frozenset[str], confirm: Callable[[str, str, bool], bool]) -> str:
+    """A complete file command can precede an independent behavior, even without a second file."""
+    first = _DIRECTIVE.match(text)
+    if not first or first["both"] or first["verb"].lower() == "create":
+        return ""
+    path = first["quoted"] or first["bare"]
+    if path not in known or not _looks_like_file(path, frozenset()) or "new" in (first["file"] or "").lower():
+        return ""
+    join = _AND.match(text, first.end())
+    second = _SYMBOL_EDIT.match(text, join.end()) if join else None
+    if not second:
+        return ""
+    target = second["target"]
+    name = target.strip("`")
+    purpose = _BEHAVIOR_PURPOSE.fullmatch(text, second.end())
+    if (not name.isidentifier() or name.startswith("_") or name in known
+            or not purpose or _RUNTIME.search(purpose["object"]) or _QUALIFIED_PURPOSE.search(purpose["object"])
+            or not confirm(path, name, target.startswith("`") and not second["label"])):
+        return ""
+    return text[:first.end()]
+
+
 def compile_contract(brief: str, *, excluded_paths: Sequence[str] = (),
-                     known_paths: Sequence[str] = ()) -> Contract:
+                     known_paths: Sequence[str] = (),
+                     independent_edit: Callable[[str, str, bool], bool] | None = None) -> Contract:
     """Bind literal operations using exact parent paths to disambiguate names."""
     encoded = brief.encode()
     changes, behavior = [], []
@@ -514,7 +561,20 @@ def compile_contract(brief: str, *, excluded_paths: Sequence[str] = (),
             bound = _bind_directive(directive, clause.id, span, excluded, known)
             if bound is None:
                 has_behavior = True
-            elif conflicting is not None and not (question or alternative or sentence_start < alternative_end):
+                # Only submission coverage has the original editable sources. Keep the
+                # complete behavior and its identity, and never split subordinate prose.
+                if (independent_edit is None or directive != text or len(brief) > MAX_OBLIGATION_TEXT
+                        or encoded[:span.start_byte].strip() or encoded[span.end_byte:].strip() not in (b"", b".")):
+                    continue
+                original_text = encoded[span.start_byte:span.end_byte].decode()
+                if "\n" in original_text or "\r" in original_text:
+                    continue
+                first = _leading_edit(original_text, known, independent_edit)
+                if not first:
+                    continue
+                first_span = replace(span, end_byte=span.start_byte + len(first.encode()))
+                bound = _bind_directive(first, clause.id, first_span, excluded, known)
+            if bound and conflicting is not None and not (question or alternative or sentence_start < alternative_end):
                 changes.extend(change for change in bound if not _conflicts(change.path, conflicting))
         if has_behavior:
             behavior.append((clause.id, text))

@@ -261,6 +261,21 @@ def _walk_scope(stmts: Iterable[ast.AST]) -> Iterable[ast.AST]:
             yield from _walk_scope(ast.iter_child_nodes(n))
 
 
+def has_module_import_or_assignment(body: Iterable[ast.stmt], name: str) -> bool:
+    """Recognize ordinary imports and assignments without resolving their values."""
+    for node in _walk_scope(body):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any((alias.asname or alias.name.partition(".")[0]) == name for alias in node.names):
+                return True
+        elif isinstance(node, ast.Assign):
+            if any(name in _target_names(target) for target in node.targets):
+                return True
+        elif (isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None
+              and name in _target_names(node.target)):
+            return True
+    return False
+
+
 def _value_src(value: ast.AST | None) -> tuple[str, str]:
     if isinstance(value, ast.Await):
         value = value.value
