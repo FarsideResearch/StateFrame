@@ -17666,7 +17666,7 @@ def work(d, *, resume=None):
                             elif _behavior_on and _review_mode == "behavior_witness":
                                 from kernel_behavior_witness import (
                                     admit_proposal, context_for_runtime, execute_admitted,
-                                    probe_source, record_refused_probe,
+                                    probe_source, public_probe_refusal_reply, record_refused_probe,
                                     selected_host_obligation,
                                 )
                                 from kernel_clause_discriminator import settle_witness_execution
@@ -17708,8 +17708,7 @@ def work(d, *, resume=None):
                                         measurement, _proposal,
                                         reason=str(_admission.get("reason") or "admission_rejected"),
                                         clause_id=_clause_id, clause=_clause, bolt=bolt)
-                                    obs = ("behavior witness UNRUNNABLE "
-                                           + json.dumps(_unrunnable, sort_keys=True, default=str))
+                                    obs = public_probe_refusal_reply(_unrunnable)
                                 else:
                                     _bound = execute_admitted(
                                         measurement, _admission, observation_probe_runner,

@@ -657,6 +657,28 @@ def record_refused_probe(runtime: object, proposal: Mapping[str, object], *,
     return record
 
 
+def public_probe_refusal_reply(record: Mapping[str, object]) -> str:
+    """Report the admission decision without exposing the host's settlement record."""
+    details = {
+        "clause_id": record["clause_id"], "reason": record["reason"], "result": UNRUNNABLE_RESULT,
+        "admitted": False, "executed": False, "certifies_clause": False,
+    }
+    prefix = f"behavior witness {UNRUNNABLE_RESULT} "
+    # The preceding action in a native batch is previewed in the FrameFit action
+    # ledger. Keep a six-field decision there even if the submitted ID was huge.
+    preview_limit = 240
+    if len(str(details["clause_id"])) <= preview_limit:
+        reply = prefix + json.dumps(details, sort_keys=True)
+        if len(reply) <= preview_limit:
+            return reply
+    details["clause_id"] = ""
+    reply = prefix + json.dumps(details, sort_keys=True)
+    if len(reply) <= preview_limit:
+        return reply
+    details["reason"] = "admission_rejected"
+    return prefix + json.dumps(details, sort_keys=True)
+
+
 def _stage_uncertified(runtime: object, clause_ids: Sequence[str], *, reason: str) -> bool:
     try:
         from kernel_uncertified_submit import _green_current, mode as submit_mode, stage
