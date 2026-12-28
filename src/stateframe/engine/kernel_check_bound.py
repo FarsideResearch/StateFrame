@@ -631,7 +631,7 @@ def describe_stop(stop: Mapping[str, object], *, selector: str | None = None) ->
 
 
 def is_stop_text(text: object) -> bool:
-    """True when the first line of model-facing text is a bound stop (``describe_stop``).
+    """True when model-facing text begins with an engine check stop.
 
     Only the first line counts: the engine writes it; check output that follows it cannot.
     """
@@ -643,7 +643,9 @@ def stop_line(text: object) -> str | None:
     if not isinstance(text, str):
         return None
     first = text.lstrip("\n").split("\n", 1)[0]
-    return first if first.startswith(STOP_PREFIX) else None
+    # The progress watchdog and resource stops use incomplete_label's other
+    # heading. Display recognition alone is never execution evidence.
+    return first if first.startswith((STOP_PREFIX, "check incomplete: ")) else None
 
 
 def is_bound_stop(stop: object) -> bool:

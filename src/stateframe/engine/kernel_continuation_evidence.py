@@ -786,12 +786,16 @@ class HostEvidence:
                     )
                     if tests and all(type(test.get("exit_code")) is int for test in tests):
                         green = all(test["exit_code"] == 0 for test in tests)
+                        interrupted = any(test.get("execution_stop") is not None
+                                          or test.get("execution_complete", True) is not True
+                                          for test in tests)
                         # JobQueue completion may add FAIL_WITH_WITNESS after the test
                         # subprocess has completed.  That is a failed audit
                         # observation, not an unclosed execution: the test
                         # effect still settled and may be revalidated.
                         if (result == "FAIL_WITH_WITNESS"
-                                or green == (result in {"GREEN", "PARTIAL_PASS"})):
+                                or (green == (result in {"GREEN", "PARTIAL_PASS"})
+                                    and not (green and interrupted))):
                             status = "applied"
                             try:
                                 from kernel_green_evidence_owner import (
@@ -802,7 +806,7 @@ class HostEvidence:
                             if _owner_enabled is not None and _owner_enabled():
                                 record_fresh_test()
                     elif (
-                        result in {"GREEN", "PARTIAL_PASS", "RED"}
+                        not tests and result in {"GREEN", "PARTIAL_PASS", "RED"}
                         and receipt_confirms_result
                         and record.get("before_binding") == current
                         and record.get("after_binding") == current
@@ -835,7 +839,16 @@ class HostEvidence:
                              and test.get("continuation_id") == effect.intention_id
                              and test.get("request_id") == effect.request_id
                              and effect.intent_sequence < test["sequence"] < event["sequence"]]
-                    if len(tests) == 1:
+                    batch_receipts = [row for row in receipts
+                                      if row is not None and row["receipt"] in matching
+                                      and row["receipt"].get("kind") == "test"]
+                    if any("test_batch_sha256" in row["receipt"] for row in batch_receipts):
+                        from kernel_selector_batch import stopped_batch_matches
+                        if (len(batch_receipts) == 1
+                                and batch_receipts[0]["receipt"].get("result_class") == result
+                                and stopped_batch_matches(tests, batch_receipts[0], current)):
+                            status = "not_applied"
+                    elif len(tests) == 1:
                         test = tests[0]
                         try:
                             stop = validate_execution_stop(test.get("execution_stop"))

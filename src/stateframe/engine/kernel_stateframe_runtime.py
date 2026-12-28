@@ -9252,6 +9252,13 @@ class StateFrameRuntime:
         return isinstance(receipt_id, str) and bool(receipt_id.strip())
 
     @staticmethod
+    def _test_completed(event: Mapping[str, object]) -> bool:
+        # The process leader can exit zero before the watchdog stops its tree.
+        return (event.get("execution_stop") is None
+                and event.get("execution_complete", True) is True
+                and type(event.get("exit_code")) is int)
+
+    @staticmethod
     def _test_invalidation_receipt_fields(
             event: Mapping[str, object], owner: object | None,
             runtime: object | None = None,
@@ -9278,9 +9285,10 @@ class StateFrameRuntime:
         integrity_ok = not isinstance(integrity, Mapping) or str(
             integrity.get("status", "")).upper() in {"PASS", "CLEAN", "OK"}
         result_class = (
-            "GREEN" if type(exit_code) is int and exit_code == 0
+            "UNKNOWN" if not StateFrameRuntime._test_completed(event)
+            else "GREEN" if exit_code == 0
             and event.get("binding_stable") is True and integrity_ok
-            else "RED" if type(exit_code) is int and exit_code != 0
+            else "RED" if exit_code != 0
             else "UNKNOWN"
         )
         return {
@@ -9342,7 +9350,7 @@ class StateFrameRuntime:
             # selected test paths at the binding checked by this subprocess.
             **self._test_invalidation_receipt_fields(event, owner, self),
         })
-        if event.get("exit_code") == 0:
+        if StateFrameRuntime._test_completed(event) and event.get("exit_code") == 0:
             StateFrameRuntime.remember_public_green_for_delivery(self)
         from kernel_readiness_authority import runtime_enabled
         if runtime_enabled(self):

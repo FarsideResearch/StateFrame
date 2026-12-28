@@ -118,6 +118,10 @@ For a failing pytest example, keep the full name in brackets when you
 rerun it. If a successful command reports `pytest_calls=0`, check why
 pytest skipped the selected tests.
 
+If one test passes and the next stops, check the stop reason. Address it
+before rerunning the stopped test. An earlier pass covers only the test
+that finished. StateFrame can reuse a CPU limit result on unchanged files.
+
 If the starting project could not import, inspect the delivered diff
 before continuing. A complete pass on the original pytest cases can
 preserve an earlier repair after a later regression.

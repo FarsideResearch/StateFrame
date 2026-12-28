@@ -738,12 +738,17 @@ def open_counterexample_ids(runtime: object, frame: Mapping[str, object] | None 
 
 
 def _is_green(value: object) -> bool:
+    if getattr(value, "execution_stop", None) is not None or getattr(value, "unit_exit", 0) != 0:
+        return False
     if isinstance(value, Mapping):
+        if value.get("execution_stop") is not None or value.get("execution_complete", True) is not True:
+            return False
         result = str(value.get("result_class", value.get("status", ""))).upper()
-        return result in _GREEN_RESULTS or value.get("exit_code", value.get("exit")) == 0
+        code = value.get("exit_code", value.get("exit"))
+        return result in _GREEN_RESULTS or (type(code) is int and code == 0)
     text = str(value)
-    return bool(re.search(r"pytest exit\s+0\b", text, flags=re.IGNORECASE)
-                or "ALL TESTS PASSED" in text.upper())
+    return bool(re.match(r"pytest exit\s+0\b", text.lstrip(), flags=re.IGNORECASE)
+                or text.lstrip().upper().startswith("ALL TESTS PASSED"))
 
 
 def _product_revision(runtime: object, frame: Mapping[str, object] | None) -> object:

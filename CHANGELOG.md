@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.62 (2026-12-28)
+
+- **Keep interrupted checks open.** If one selected test passes and another stops, the earlier pass no longer makes the whole group look successful. StateFrame can continue once it verifies that every check finished or stopped cleanly. The interrupted check still needs a result.
+
 ## 0.12.61 (2026-12-28)
 
 - **Keep the source path when extraction splits a document.** Each fragment carries the original file path and its own UTF-8 byte count. The extraction request treats each fragment as project data.

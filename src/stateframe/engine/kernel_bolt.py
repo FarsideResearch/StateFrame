@@ -1590,6 +1590,7 @@ class KernelBolt:
                  result_set_digest: str | None = None,
                  grep_page: str | None = None,
                  test_output: str | None = None,
+                 test_batch_sha256: str | None = None,
                  failure_phases: Sequence[str] = (),
                  effects: tuple[dict, ...] = (),
                  exit_code: int | None = None) -> None:
@@ -1640,6 +1641,8 @@ class KernelBolt:
             rec["anchor"] = anchor
         if kind == "test" and failure_phases:
             rec["failure_phases"] = list(failure_phases)
+        if kind == "test" and result_class == "NO_VERDICT" and test_batch_sha256 is not None:
+            rec["test_batch_sha256"] = test_batch_sha256
         # Baseline organs consume the exact legacy record. The experimental retry
         # history has its own canonical identity and cannot alter baseline advice.
         legacy_retry_record = dict(rec)
