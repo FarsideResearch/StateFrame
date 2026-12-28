@@ -137,6 +137,10 @@ class RevisionPlan:
 
     def note_run(self, ident: str) -> None:
         self.ran.append(ident)
+        self.note_observed(ident)
+
+    def note_observed(self, ident: str) -> None:
+        """Update scheduling age even when an admitted setup diagnostic used no file start."""
         self.observed[ident] = [self.revision, self.sequence]
 
     def note_carried(self, ident: str) -> None:

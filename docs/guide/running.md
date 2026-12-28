@@ -136,6 +136,12 @@ Repetitive replies that StateFrame discards during output-limit recovery and rep
 
 In the [run journal](storage.md#what-a-run-stores), look for `witness_red_delivered` or `witness_red_reshown`. Match its `transport_attempt_id` with the `event_id` of `request_submitted` and its `response_event_id` with the `event_id` of `response_received`. The receipt establishes that the request carried the failure. To verify a repair, rerun the relevant check on the resulting files.
 
+## Checking witness results
+
+To verify a new behavior with a pytest test StateFrame added, the host needs a passing run on the current files and a qualifying failure on the reconstructed parent. When the run uses a file, class, test or parameter case, the host replays the same selection for that file. For example, selecting `tests/test_shipping.py::test_fee[priority]` verifies that case. A failure in a different, unselected case does not qualify. When the selected arguments exceed the command limit, a supported pytest command can use an argument file in fresh temporary storage. If the command or storage cannot support the list, StateFrame records an environment error for the parent replay.
+
+An ordinary witness with unavailable saved source can report `could not run` without using a file start. Look for `setup_error` in the run journal. Other eligible witnesses can start within the existing limits. Once StateFrame starts setting up execution from verified source, a later setup or launch error still uses the start.
+
 ## Inputs used by visible checks
 
 Suppose a pytest check reads `expected.txt` to compare it with the program's output. Changing the expected text could make a broken program pass. When StateFrame pins that file as an input, an incomplete run that changes or removes it leaves the entire change for review, even if the final check passes. Look for `in_place_skipped` in `summary.json` and inspect `final.diff` in the run directory.

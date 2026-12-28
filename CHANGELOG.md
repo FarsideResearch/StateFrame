@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.60 (2026-12-28)
+
+- **Verify the same pytest cases on the parent revision.** When StateFrame uses a test it added as evidence, it replays the same selected file, class, test or parameter case from that file. Large supported selections use temporary storage for their argument list.
+- **Keep check starts available when saved source is unavailable.** For an ordinary witness check, StateFrame records a setup error when its saved source cannot be loaded at preflight and leaves the start available for another eligible check.
+- **Keep the deciding assertion visible when grouped check output is clipped.** If the public receipt includes the assertion, StateFrame can show an excerpt within the existing display budget while keeping the other files' visible result summaries.
+
 ## 0.12.59 (2026-12-28)
 
 - **Keep the original example in view.** When the agent changes a new pytest check after it fails, StateFrame can show the earlier assertion and identify which product revision it tested. A pass under the same name can cover a different case.

@@ -235,6 +235,8 @@ For a failing witness, StateFrame records delivery only when the answering reque
 
 When the agent rewrites a new pytest check after an assertion fails, StateFrame can remind it what the original assertion observed. A passing test with the same name may now exercise a different case. [Reviewing changed test coverage](docs/guide/running.md#reviewing-changed-test-coverage)
 
+When StateFrame uses a test it added as evidence for new behavior, it replays the same selected pytest cases from that file on the parent revision. If saved source for an ordinary witness check is unavailable at preflight, StateFrame records the setup error and leaves the start available for another eligible check. [Checking witness results](docs/guide/running.md#checking-witness-results)
+
 Set `STATEFRAME_REQUIREMENT_RECHECK=on` in the shell or a custom profile to get one check against the task's own sentences when the model first says it is done. StateFrame returns those sentences as a numbered checklist and asks the model to check them before finishing. The setting is off by default and makes no separate evaluator call, but the refusal can add model steps and requests. Request bytes are unchanged when the setting is off. It does not run when the task has fewer than two sentences or fewer than two model steps remain. See [Running](docs/guide/running.md#closing-check-requirement-recheck) for measurements and details.
 
 ## What the agent can do

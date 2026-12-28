@@ -667,11 +667,12 @@ def _capture_metadata(output_truncated: object) -> dict[str, object]:
     }
 
 
-def _summary(receipt: Mapping[str, object]) -> str:
+def check_summary_parts(receipt: Mapping[str, object]) -> tuple[str, str, str]:
+    """Return the canonical header, fields through the assertion, and remaining details."""
     context = str(receipt.get("assertion_context_preview") or "NO ASSERTION CONTEXT")
     environment_error = receipt.get("environment_error")
     phases = receipt.get("failure_phases")
-    return (
+    header = (
         (f"ENVIRONMENT_ERROR {environment_error}\n" if environment_error else "")
         + "CHECK_FAILURE_SUMMARY "
         f"execution_id={receipt.get('execution_id', 'UNKNOWN')} "
@@ -680,8 +681,10 @@ def _summary(receipt: Mapping[str, object]) -> str:
         f"reached_observation={receipt.get('reached_observation')} "
         f"failure_phase={receipt.get('failure_phase', 'UNKNOWN')} "
         f"{f'failure_phases={phases!r} ' if phases else ''}"
-        f"selector={receipt.get('selector', '')} "
-        f"selector_scope={receipt.get('selector_scope', [])!r} "
+        f"selector={receipt.get('selector', '')}"
+    )
+    assertion_fields = (
+        f" selector_scope={receipt.get('selector_scope', [])!r} "
         f"execution_complete={receipt.get('execution_complete', False)} "
         f"termination_reason={receipt.get('termination_reason', 'UNKNOWN')} "
         f"output_truncated={receipt.get('output_truncated')} "
@@ -689,8 +692,10 @@ def _summary(receipt: Mapping[str, object]) -> str:
         f"capture_status={receipt.get('capture_status', 'UNKNOWN')} "
         f"counts={receipt.get('counts', {})!r} "
         f"revision={receipt.get('revision', 'UNKNOWN')} "
-        f"assertion_context={context!r} "
-        f"runner_tail={str(receipt.get('runner_tail') or '')!r} "
+        f"assertion_context={context!r}"
+    )
+    remaining = (
+        f" runner_tail={str(receipt.get('runner_tail') or '')!r} "
         f"stdout_bytes={receipt.get('stdout_bytes', 0)} "
         f"stderr_bytes={receipt.get('stderr_bytes', 0)} "
         f"assertion_context_omitted_bytes={receipt.get('assertion_context_omitted_bytes', 0)} "
@@ -699,6 +704,11 @@ def _summary(receipt: Mapping[str, object]) -> str:
         f"wrapper_parse_error={receipt.get('wrapper_parse_error', '')!r} "
         f"full_output_handle={receipt.get('full_output_handle')}"
     )
+    return header, assertion_fields, remaining
+
+
+def _summary(receipt: Mapping[str, object]) -> str:
+    return "".join(check_summary_parts(receipt))
 
 
 def classify_check_outcome(

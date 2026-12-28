@@ -91,6 +91,10 @@ If you see `Changed test coverage`, compare the earlier assertion with your
 request. When the expected behavior still applies, verify that example on
 the current code. A rewritten test can pass while missing the original case.
 
+For a test StateFrame added, use its pytest node ID to rerun the same case.
+If a witness is marked `could not run`, check the setup error before using
+its result as evidence. [Checking witness results](docs/guide/running.md#checking-witness-results)
+
 If StateFrame refuses a behavior probe with `UNRUNNABLE`, read the reason in
 the reply. The probe did not run. Use a project test or a manual check to
 verify the affected requirement before applying the result. If the clause ID

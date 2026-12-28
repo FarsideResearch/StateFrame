@@ -6,9 +6,15 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
-from kernel_check_receipts import run_files, run_receipt_ids, run_result
+from kernel_check_receipts import (
+    check_summary_parts,
+    run_files,
+    run_receipt_ids,
+    run_result,
+)
 from kernel_evidence_pin import neutralize_pin_body, pin_dedup_enabled
 from kernel_request_source_window import MODEL_WINDOW_MARKER, WINDOW_MARKER
 
@@ -34,6 +40,7 @@ _CHECK_FIELDS = (
     "recent_test_feedback", "probe_receipts", "receipts",
 )
 _CANONICAL_CHECK_SOURCE = "_check_output_receipts"
+_BOUNDED_EXCERPT = " [... bounded excerpt]"
 
 
 def enabled() -> bool:
@@ -88,7 +95,7 @@ def _clip(value: object, limit: int) -> str:
     text = str(value or "")
     if len(text) <= limit:
         return text
-    return text[:max(0, limit - 24)] + " [... bounded excerpt]"
+    return text[:max(0, limit - 24)] + _BOUNDED_EXCERPT
 
 
 def _number(value: object) -> int:
@@ -417,6 +424,11 @@ def _collapse_to_canonical_receipts(
             "selector": canonical.get("selector"),
             "selector_scope": list(canonical.get("selector_scope") or ()),
         })
+        assertion = canonical.get("assertion_context_preview")
+        if (canonical.get("outcome") == "BEHAVIOR_FAIL"
+                and canonical.get("reached_observation") is True
+                and isinstance(assertion, str) and assertion.strip()):
+            merged["assertion_context_preview"] = assertion
         for key in ("stdout_bytes", "stderr_bytes", "stdout_omitted_bytes",
                     "stderr_omitted_bytes", "assertion_context_omitted_bytes"):
             if canonical.get(key) is not None:
@@ -696,20 +708,88 @@ def _task_contains_clause(task: str, clause: str, *, minimum: int = 40) -> bool:
     return re.search(r"(?<![^\W_])" + pattern + r"(?![^\W_])", task) is not None
 
 
-def _fit_pin_core(lines: list[str], *, end: str) -> list[str]:
+@dataclass(frozen=True)
+class _DecidingOutput:
+    assertion: str
+    assertion_end: int | None
+    rows: tuple[tuple[int, int], ...]
+
+
+def _check_wire_sizes(text: str) -> tuple[int, int, int]:
+    # Pins are either plain messages or inside the UTF-8 typed owner message.
+    # The provider JSON serializer escapes both forms with ensure_ascii=True.
+    inner = json.dumps(text, ensure_ascii=False)
+    return len(text.encode("utf-8")), len(json.dumps(text)), len(json.dumps(inner))
+
+
+def _largest_fitting_prefix(length: int, fits: Callable[[int], bool]) -> int:
+    start, end = 0, length + 1
+    while end - start > 1:
+        middle = (start + end) // 2
+        if fits(middle):
+            start = middle
+        else:
+            end = middle
+    return start
+
+
+def _fit_deciding_check_output(original: str, ordinary: str, deciding: _DecidingOutput) -> str:
+    if original == ordinary:
+        return ordinary
+    visible = ordinary.removesuffix(_BOUNDED_EXCERPT)
+    if deciding.assertion_end is not None and deciding.assertion_end <= len(visible):
+        return ordinary
+
+    # Keep every complete sibling already shown and the visible header of
+    # the partially shown sibling. An assertion may reuse only the remainder.
+    preserved = 0
+    for whole_end, header_end in deciding.rows:
+        if whole_end <= len(visible):
+            preserved = whole_end
+        else:
+            preserved = max(preserved, min(header_end, len(visible)))
+            break
+    budget = _check_wire_sizes(ordinary)
+
+    def candidate(assertion: str, length: int) -> str:
+        return "deciding_assertion=" + json.dumps(assertion, ensure_ascii=False) + "\n" + visible[:length] + _BOUNDED_EXCERPT
+
+    def fits(text: str) -> bool:
+        return all(actual <= limit for actual, limit in zip(_check_wire_sizes(text), budget, strict=True))
+
+    assertion = deciding.assertion
+    if not fits(candidate(assertion, preserved)):
+        size = _largest_fitting_prefix(len(assertion) - 1, lambda size: fits(
+            candidate(assertion[:size] + _BOUNDED_EXCERPT, preserved)))
+        if not size:
+            return ordinary
+        assertion = assertion[:size] + _BOUNDED_EXCERPT
+    length = _largest_fitting_prefix(
+        len(visible) - preserved, lambda size: fits(candidate(assertion, preserved + size)))
+    return candidate(assertion, preserved + length)
+
+
+def _fit_pin_core(lines: list[str], *, end: str,
+                  deciding_check_output: _DecidingOutput | None = None) -> list[str]:
     """Bound explanatory fields without ever cutting a normative marker."""
     limits = (900, 600, 360, 220, 120)
     variable_prefixes = (
         "check_output=", "historical_failure=", "prior_refusal=",
         "rejected_arguments=", "requirements_source=",
     )
+    check_index = next((i for i, line in enumerate(lines) if line.startswith("check_output=")), None)
+    original = lines[check_index].removeprefix("check_output=") if check_index is not None else ""
     for limit in limits:
         if _pin_bytes([*lines, end]) <= EVIDENCE_MAX_BYTES:
-            return lines
+            break
         for index, line in enumerate(lines):
             prefix = next((item for item in variable_prefixes if line.startswith(item)), None)
             if prefix is not None:
                 lines[index] = prefix + _clip(line[len(prefix):], limit)
+    if deciding_check_output is not None and check_index is not None:
+        ordinary = lines[check_index].removeprefix("check_output=")
+        lines[check_index] = "check_output=" + _fit_deciding_check_output(
+            original, ordinary, deciding_check_output)
     return lines
 
 
@@ -796,17 +876,62 @@ def _unresolved_historical_failures(
     return result
 
 
+def _canonical_check_boundaries(row: Mapping[str, object], receipts: object) -> tuple[int, int] | None:
+    if not isinstance(receipts, Mapping):
+        return None
+    receipt = receipts.get(str(row.get("receipt_id") or ""))
+    if not isinstance(receipt, Mapping):
+        return None
+    header, assertion_fields, remainder = check_summary_parts(receipt)
+    rendered = _public_check_text(header + assertion_fields + remainder)
+    if rendered != row.get("text"):
+        return None
+    visible_header = _public_check_text(header)
+    through_assertion = _public_check_text(header + assertion_fields)
+    if not rendered.startswith(through_assertion) or not through_assertion.startswith(visible_header):
+        return None
+    return len(neutralize_pin_body(visible_header)), len(neutralize_pin_body(through_assertion))
+
+
 def _action_check_output(selected: Mapping[str, object], checks: Sequence[Mapping[str, object]],
-                         result: Mapping[str, object], run_ids: Sequence[object] = ()) -> str:
-    """The selected check, or every file of its run: showing only the last file hid the others."""
+                         result: Mapping[str, object], run_ids: Sequence[object] = (), *,
+                         receipts: object = None) -> tuple[str, _DecidingOutput | None]:
+    """Return the regular output and its deciding failure view for a clipped run."""
     files = sorted(run_files(selected, checks, run_ids), key=lambda row: int(row.get("ordinal", -1)))
     shown = files[-_MAX_ACTION_CHILDREN:]
     if any(row is result for row in files) and not any(row is result for row in shown):
         # The headline must not name a result that the output leaves out.
         shown = [result, *shown[1:]]
     if len(shown) < 2:
-        return _clip(selected.get("text", "NO CHECK OUTPUT RECORDED"), 1400)
-    return "\n".join(_clip(row.get("text", ""), 1400) for row in shown)
+        return _clip(selected.get("text", "NO CHECK OUTPUT RECORDED"), 1400), None
+    chunks = [_clip(row.get("text", ""), 1400) for row in shown]
+    output = "\n".join(chunks)
+    assertion = result.get("assertion_context_preview")
+    if not isinstance(assertion, str) or not any(row is result for row in shown):
+        return output, None
+
+    preview = neutralize_pin_body(_public_check_text(assertion))
+    span_end = None
+    spans = []
+    offset = 0
+    for row, text in zip(shown, chunks, strict=True):
+        visible = text if text == row.get("text") else text.removesuffix(_BOUNDED_EXCERPT)
+        visible_len = len(neutralize_pin_body(visible))
+        text_len = len(neutralize_pin_body(text))
+        boundaries = _canonical_check_boundaries(row, receipts)
+        if boundaries is None:
+            if row is result:
+                return output, None
+            # A legacy or unverified partial row keeps all of its visible text.
+            header_end = text_len
+        else:
+            header_end, assertion_end = boundaries
+            header_end = min(header_end, text_len)
+            if row is result and assertion_end <= visible_len:
+                span_end = offset + assertion_end
+        spans.append((offset + text_len, offset + header_end))
+        offset += text_len + 1
+    return output, _DecidingOutput(preview, span_end, tuple(spans))
 
 
 def render_evidence_pin(
@@ -884,11 +1009,13 @@ def render_evidence_pin(
     menu_names = _menu_names(tools)
     retrieval_handle = _requirements_retrieval_handle(runtime, frame_map, requirements)
     retrieval_action = "read_ticket" if "read_ticket" in menu_names else "none"
+    check_output, deciding_check_output = _action_check_output(
+        selected, checks, result, run_ids, receipts=getattr(runtime, _CANONICAL_CHECK_SOURCE, None))
     lines = [
         EVIDENCE_START,
         f"check_status={result.get('status', 'UNKNOWN')}; freshness={freshness}",
         f"readiness_claim={readiness}",
-        "check_output=" + _action_check_output(selected, checks, result, run_ids),
+        "check_output=" + check_output,
         ("resolved_outcome=" if resolved is not None else "prior_refusal=") + refusal_text,
     ]
     # Native tool schemas are the complete action contract; do not repeat their
@@ -999,7 +1126,9 @@ def render_evidence_pin(
         + "; requirements_retrieval_handle=" + retrieval_handle
         + "; retrieval_action=" + retrieval_action
     )
-    bounded_lines = _fit_pin_core([*lines, *selected_lines, marker], end=EVIDENCE_END)
+    bounded_lines = _fit_pin_core(
+        [*lines, *selected_lines, marker], end=EVIDENCE_END,
+        deciding_check_output=deciding_check_output)
     if _pin_bytes([*bounded_lines, EVIDENCE_END]) > EVIDENCE_MAX_BYTES:
         # This is a pathological all-core-overflow case.  Preserve every
         # authoritative locator and make the loss explicit rather than using a

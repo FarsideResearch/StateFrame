@@ -1056,6 +1056,7 @@ def execute_current(root: Path, state: dict, journal: object,
                 and previous["frozen_available"].get(ident) == available[ident]):
             rows.extend(prior_rows[ident])
             continue
+        sealed = frozen[ident] if frozen is not None else None
         if plan is not None and ident not in bindings:
             old = earlier.get(ident, [])
             # Setup failures are not evidence about the product. In particular, a
@@ -1081,8 +1082,11 @@ def execute_current(root: Path, state: dict, journal: object,
                 plan.note_skipped(ident, reason)
                 stale.extend(old)
                 continue
-            plan.note_run(ident)
-        sealed = frozen[ident] if frozen is not None else None
+            if use_frozen and sealed is None:
+                # Admission still records a setup diagnostic, but no file starts.
+                plan.note_observed(ident)
+            else:
+                plan.note_run(ident)
         expand_case = "witness_id" in source
         trace_options = {"retain_product_frame": True} if ident in generated else {}
         if ident in bindings:
