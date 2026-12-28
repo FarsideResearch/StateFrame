@@ -596,16 +596,31 @@ def _text_parts(content: object) -> tuple[str, ...]:
 
 
 def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRed, ...],
-                        wire: bytes, final_body: Mapping[str, object], wire_request_id: str) -> None:
-    """Settle whole red blocks only against their exact serialized USER bytes."""
+                        wire: bytes, final_body: Mapping[str, object], wire_request_id: str, *,
+                        transport_attempt_id: str | None = None, response_event_id: str | None = None) -> None:
+    """Settle current whole red blocks against the accepted attempt's exact USER bytes."""
     import kernel_witness_execution as producer
 
+    confirmed = transport_attempt_id is not None and response_event_id is not None
+    if not producer.reds_are_current(runtime, require_root=confirmed):
+        return
     user_text = tuple(text for row in final_body["messages"] if row.get("role") == "user"
                       for text in _text_parts(row.get("content")))
     reshow = producer.red_reshow_pending(runtime)
+    pending = set(producer.pending_product_reds(runtime, scheduled=True))
+    scheduled = None
     delivered = []
+    focused = []
     checked: dict[str, tuple[int, bool]] = {}
     for verdict, block in reds:
+        is_focus = _is_focus_block(block)
+        if verdict not in pending:
+            if not (reshow or is_focus):
+                continue
+            if scheduled is None:
+                scheduled = set(producer.scheduled_product_reds(runtime))
+            if verdict not in scheduled:
+                continue
         if block not in checked:
             encoded = json.dumps(block)[1:-1].encode("ascii")
             checked[block] = len(encoded), encoded in wire and any(block in text for text in user_text)
@@ -614,11 +629,15 @@ def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRe
             "obligation_id": verdict.obligation_id, "node_id": verdict.node_id,
             "receipt_id": verdict.receipt_id, "wire_request_id": wire_request_id, "bytes": size,
         }
+        if confirmed:
+            fields.update(transport_attempt_id=transport_attempt_id, response_event_id=response_event_id)
         # A re-show of a delivered testmaker red carries the same receipt.
         repeated = reshow and producer.testmaker_red_was_delivered(runtime, verdict)
         if carried:
             kind = "witness_red_reshown" if repeated else "witness_red_delivered"
             delivered.append((verdict, kind, fields))
+            if is_focus:
+                focused.append((verdict, block))
         else:
             kind = "witness_red_reshow_shed" if repeated else "witness_red_shed"
             _emit_to(journal, kind, level="ERROR", wire_bytes=len(wire), **fields)
@@ -626,7 +645,6 @@ def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRe
         producer.mark_delivered(runtime, tuple(verdict for verdict, _, _ in delivered), wire_request_id)
         for _, kind, fields in delivered:
             _emit_to(journal, kind, **fields)
-    focused = [(verdict, block) for verdict, block in reds if checked[block][1] and _is_focus_block(block)]
     if focused:
         from kernel_focused_red import note_shown
 

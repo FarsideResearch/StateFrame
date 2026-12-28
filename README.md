@@ -231,6 +231,10 @@ A later unrelated check can add useful evidence while a configured check still f
 
 After an edit and a passing public check, StateFrame can report a failing witness on the next model request. The observation includes the requirement, the observed failure and a preview of the test that ran.
 
+For a failing witness, StateFrame records delivery only when the answering request carried the whole failure and the result still matches the workspace. Use a check on the resulting files to verify a repair. [Auditing witness delivery](docs/guide/running.md#auditing-witness-delivery)
+
+When the agent rewrites a new pytest check after an assertion fails, StateFrame can remind it what the original assertion observed. A passing test with the same name may now exercise a different case. [Reviewing changed test coverage](docs/guide/running.md#reviewing-changed-test-coverage)
+
 Set `STATEFRAME_REQUIREMENT_RECHECK=on` in the shell or a custom profile to get one check against the task's own sentences when the model first says it is done. StateFrame returns those sentences as a numbered checklist and asks the model to check them before finishing. The setting is off by default and makes no separate evaluator call, but the refusal can add model steps and requests. Request bytes are unchanged when the setting is off. It does not run when the task has fewer than two sentences or fewer than two model steps remain. See [Running](docs/guide/running.md#closing-check-requirement-recheck) for measurements and details.
 
 ## What the agent can do

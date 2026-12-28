@@ -1404,6 +1404,12 @@ DOCUMENTED_REJECT.update({
     "blind_witness_author_salvaged": (
         "Salvaged provider output is still in memory and may be about to create witness files."
     ),
+    "retained_example_observed": (
+        "A new executed assertion changes the retained example in the next worker checkpoint."
+    ),
+    "retained_example_rechecked": (
+        "An automatic recheck changed the retained observation or spent its one active attempt."
+    ),
     "carried_content_on_wire": (
         "Request preparation freezes pending blocks, including run-wide offers absent from the checkpoint."
     ),
@@ -2156,6 +2162,12 @@ def checkpoint(runtime, messages, worker_state):
     resume_work = resume_work_checkpoint_section(runtime)
     if resume_work is not None:
         state[RESUME_WORK_CHECKPOINT_KEY] = resume_work
+    if (getattr(runtime, "_retained_example", None) is not None
+            or getattr(runtime, "_example_attempted", False)):
+        from kernel_retained_example import CHECKPOINT_KEY
+        from kernel_retained_example import checkpoint as checkpoint_retained_example
+
+        state[CHECKPOINT_KEY] = checkpoint_retained_example(runtime)
     # The checkpoint row is always fsynced by emit(), which also makes every earlier row durable.
     checkpoint_event = runtime.journal.emit(
         "continuation_worker_checkpoint", checkpoint=state, checkpoint_hash=digest(state))
@@ -2381,6 +2393,13 @@ def restore_runtime(runtime):
         restore_post_green_checkpoint(runtime, saved[POST_GREEN_CHECKPOINT_KEY])
     if RESUME_WORK_CHECKPOINT_KEY in saved:
         restore_resume_work_checkpoint(runtime, saved[RESUME_WORK_CHECKPOINT_KEY])
+    if "retained_example" in saved:
+        from kernel_retained_example import restore as restore_retained_example
+
+        try:
+            restore_retained_example(runtime, saved["retained_example"], records, event["sequence"])
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise WorkerResumeError("invalid retained example checkpoint") from error
     _restore_ledger(runtime.step_ledger, closed_ledger, slim_ledger,
                     runtime.journal.path.parent)
     if runtime.latest_exchange_mode != "off":

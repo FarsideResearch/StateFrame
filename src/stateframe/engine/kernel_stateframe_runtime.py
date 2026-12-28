@@ -6380,6 +6380,8 @@ class StateFrameRuntime:
         state.pop("_coverage_workspace_projection", None)
         state.pop("_partial_done_coverage", None)
         state.pop("_visible_submission_sources", None)
+        state.pop("_example_recheck", None)
+        state.pop("_example_result", None)
         return state
 
     def __setstate__(self, state):
@@ -16429,6 +16431,10 @@ class StateFrameRuntime:
                 after_applied_edit(self, receipt)
                 run_relevant_checks(self, receipt)
                 self.get_sure_table()
+            if visible_refresh_enabled() and getattr(self, "_retained_example", None) is not None:
+                from kernel_retained_example import advisory, after_edit
+
+                advisory(after_edit, self, receipt)
             try:
                 from kernel_stateframe_hstate_plus import note_applied_edit
                 note_applied_edit(self, receipt)

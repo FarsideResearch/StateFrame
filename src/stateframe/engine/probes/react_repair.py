@@ -6700,20 +6700,25 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     from kernel_original_tests import edited_check_paths, original_test_integrity
     from kernel_pilot import ACTIVE_RUNTIME
     _visible_recheck = _VISIBLE_RECHECK.get()
+    _active_runtime = ACTIVE_RUNTIME.get()
+    _retained_recheck = (_visible_recheck is not None
+                         and getattr(_active_runtime, "_example_recheck", None) is not None)
 
     def original_test_check_refusal():
         detail = original_test_integrity(root, row) if _unit is None and isinstance(row, Mapping) else ""
-        runtime = ACTIVE_RUNTIME.get()
-        if detail and runtime is not None:
-            runtime.journal.emit("original_tests_refused", gate="pytest", detail=detail, dispatch=False)
+        if detail and _active_runtime is not None and not _retained_recheck:
+            _active_runtime.journal.emit("original_tests_refused", gate="pytest", detail=detail, dispatch=False)
         return detail
 
     if refusal := original_test_check_refusal():
+        if _retained_recheck:
+            return HOST_REFUSED_PREFIX + refusal
         return _host_refusal_observation(
-            ACTIVE_RUNTIME.get(), _HostExecutionRefused(RuntimeError(refusal)),
+            _active_runtime, _HostExecutionRefused(RuntimeError(refusal)),
             selector=str(explicit or rel_hint or fn), binding=None)
     _profile = None
-    if os.environ.get("STATEFRAME_TEST_RUN_SPANS", "off").strip().lower() in {"shadow", "on"}:
+    if (not _retained_recheck
+            and os.environ.get("STATEFRAME_TEST_RUN_SPANS", "off").strip().lower() in {"shadow", "on"}):
         from kernel_test_run_spans import current_profile
         _profile = current_profile()
 
@@ -6956,7 +6961,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         if _profile:
             _profile.end_span(_config_span)
         _charge_span = _profile.start_span("test_subprocess_charge") if _profile else None
-        charge("tool_work", "test subprocess")
+        if not _retained_recheck:
+            charge("tool_work", "test subprocess")
         if _profile:
             _profile.end_span(_charge_span)
         if _profile:
@@ -6979,7 +6985,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         if _visible_recheck is not None:
             from kernel_measurement import digest
 
-            _execution_id = "visible-no-break:" + digest({"binding": _test_binding, "nodes": targets})
+            _execution_id = ("retained-example:" if _retained_recheck else "visible-no-break:") + digest(
+                {"binding": _test_binding, "nodes": targets})
         elif _runtime is not None:
             from kernel_check_truth_adapter import begin_check_execution
             _execution_id = begin_check_execution(
@@ -7182,13 +7189,18 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         if os.environ.get("STATEFRAME_PYTEST_EXPECTATIONS") == "on":
             from kernel_pytest_expectations import ACTIVE
             _prediction = ACTIVE.get()
-        _visible_report = _visible_capture is not None or _visible_observe
+        _visible_report = _retained_recheck or _visible_capture is not None or _visible_observe
         if ((_prediction is not None and _prediction.execution_id is None)
                 or _visible_report):
             from kernel_pytest_expectations import run_reported
 
             def _test_runner(command):
                 nonlocal _report
+                if _retained_recheck:
+                    from kernel_retained_example import admit_recheck
+
+                    if not admit_recheck(_runtime, root, targets):
+                        raise _HostExecutionRefused(RuntimeError("retained example admission declined"))
                 completed, _report = run_reported(
                     command, root=root, env=env, execution_id=_execution_id,
                     profiled=_profiled_command, run=_run_check, visible=_visible_report)
@@ -7197,7 +7209,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         _unit_collected = None
         _unit_source_digest = ""
         from unit_planner_v2 import coalesce_collection
-        _unit_collection = coalesce_collection(root, _unit_collection_base, targets, _runtime)
+        _unit_collection = (None if _retained_recheck
+                            else coalesce_collection(root, _unit_collection_base, targets, _runtime))
         if _unit_collection is not None:
             _collection_command, _unit_source_digest = _unit_collection
             charge("tool_work", "unit gate collection subprocess")
@@ -7207,7 +7220,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             _compose_test_command(_dispatch_cmd, targets), root=root, targets=targets, env=env,
             runner=_test_runner)
         if _shadow is not None:
-            return _shadow_observation(_shadow)
+            return str(_shadow) if _retained_recheck else _shadow_observation(_shadow)
         if getattr(p, "execution_stop", None) is not None:
             raise _CheckStopped(p, p.execution_stop)
         _is_oracle = any(str(t).endswith("_oracle.py") or "_oracle.py::" in str(t)
@@ -7342,6 +7355,14 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     if refusal := original_test_check_refusal():
         return f"{HOST_REFUSED_PREFIX}: {refusal}. The check result was discarded."
     if _visible_recheck is not None:
+        if _retained_recheck:
+            from kernel_retained_example import advisory, capture
+            from kernel_test_run_spans import parse_child_report
+
+            if _check_output_truncated is False:
+                advisory(capture, _runtime, _report, _test_binding, code=p.returncode,
+                         child=parse_child_report(_pytest_child_payload), execution_id=_execution_id)
+            return f"pytest exit {p.returncode}"
         # The exact-node recheck only publishes through the regression receipts.
         # Keep the ordinary public check and its selector coverage in the frame.
         _record_visible_pytest_outcomes(root, _runtime, row, _report, _test_binding, _visible_capture)
@@ -7673,6 +7694,16 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                 sequence=getattr(getattr(_runtime, "owner", None), "current_step", None),
                 output_truncated=_check_output_truncated,
             )
+        _retained = getattr(_runtime, "_retained_example", None)
+        if (explicit and _unit is None and not kexpr and _report and not _test_tampering
+                and not _check_output_truncated and _visible_observe and not edited_check_paths(root)
+                and (not getattr(_runtime, "_auto_verify_running", False)
+                     or getattr(_retained, "node", None) == explicit)):
+            from kernel_gate_switches import visible_refresh_enabled
+            from kernel_retained_example import advisory, observe
+
+            if visible_refresh_enabled():
+                advisory(observe, _runtime, explicit, _test_binding, _report, receipt)
         if (_visible_auto_revision and not _test_tampering and _report
                 and (_report.get("complete") is True or _report.get("partial") is True)):
             from kernel_visible_regression import record_automatic_outcomes
@@ -7881,6 +7912,13 @@ def run_tests(root: pathlib.Path, fn: str, explicit: str | None,
         return _receipt.projected_observation
     if isinstance(row, Mapping) and row.get("runner_kind") == "generic":
         return _profiled_test_run(root, fn, explicit, rel_hint, row, cause_excerpt)
+    if _VISIBLE_RECHECK.get() is not None:
+        from kernel_pilot import ACTIVE_RUNTIME
+
+        if getattr(ACTIVE_RUNTIME.get(), "_example_recheck", None) is not None:
+            # A retained check may observe only the live view. The implementation
+            # refuses changed original sources without materializing an overlay.
+            return _run_tests_impl(root, fn, explicit, rel_hint, row=row)
     from kernel_original_tests import pinned_check_view
     with ExitStack() as stack:
         try:
@@ -14907,6 +14945,7 @@ def work(d, *, resume=None):
                                     measurement._minimal_launch_request_id = _prepared.capture.request_id
                                 response = native_batch.next(
                                     ask_for_tools, list(_prepared.messages), temp=run_temp,
+                                    created_paths=created_this_run,
                                     authority_tools=_prepared.tools,
                                     tools=_request_tools, known_refs=_action_known_refs,
                                     **({"before_commit": before_commit} if before_commit is not None else {}))

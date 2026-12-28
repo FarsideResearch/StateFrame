@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.59 (2026-12-28)
+
+- **Keep the original example in view.** When the agent changes a new pytest check after it fails, StateFrame can show the earlier assertion and identify which product revision it tested. A pass under the same name can cover a different case.
+- **Finish a paired code and test edit.** A native proposal can apply a product change followed by an exact replacement in a test the worker created. Original test protections still apply.
+- **Failing witness receipts follow the answering request.** StateFrame records delivery only after recording a response to the attempt that carried the complete failure in a user message. The check must still match the current workspace. A failed send, a shortened failure or an unverifiable workspace leaves the check pending.
+- **Discarded replies no longer count as witness delivery.** A repetitive reply discarded during output-limit recovery or a reply without a chat message object leaves delivery pending. An ordinary reply at the output limit can still qualify.
+
 ## 0.12.58 (2026-12-27)
 
 - **Keep explicit file edits visible at submission.** When a single sentence names an existing file and asks for a separate Python behavior change, StateFrame can still flag the file as unchanged. The check requires a unique editable definition in a different file and leaves ambiguous joined requests unbound.

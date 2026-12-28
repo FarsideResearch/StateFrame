@@ -21,6 +21,11 @@ from kernel_read_receipts import refused_calls, finish_pending, enabled as read_
 from kernel_tool_reply import Outcome, tool_reply
 
 MAX_BATCH_CALLS = 16
+CREATED_CHECK_HINT = (
+    "For this test created in this worker, a two-action proposal may edit product code first "
+    "and end with one exact str_replace here. The request must show the complete current test "
+    "source, and the product edit must apply first. Original tests stay protected."
+)
 _CHECK_RECEIPT_DETAIL_CHARS = 1024
 RESTORE_CANDIDATE = "restore_candidate"
 _MENU_REPLAN_SIBLING = (
@@ -205,6 +210,8 @@ class NativeToolBatch:
         # Files that shell calls of the current batch changed, and their text for later edits, by revision.
         self._shell_changed: set[str] = set()
         self._shell_sources: dict[str, str] = {}
+        self._solver_created_checks = {}
+        self._created_check_target: str | None = None
 
     def _lineage(self) -> dict:
         return ({"origin_response_event_id": self.origin_response_event_id}
@@ -216,7 +223,7 @@ class NativeToolBatch:
             _authority_schemas(tools) if isinstance(tools, (list, tuple)) else None
         )
 
-    def next(self, ask, messages, *, authority_tools=None, **kwargs):
+    def next(self, ask, messages, *, authority_tools=None, created_paths=None, **kwargs):
         before_commit = kwargs.pop("before_commit", None) if _frame_routes.ROUTES_ACTIVE else None
         from kernel_measurement import ACTIVE_REQUEST
         capture = ACTIVE_REQUEST.get()
@@ -364,10 +371,17 @@ class NativeToolBatch:
             for index, item in enumerate(self.pending):
                 item['provider_call_id'] = item.get('id')
                 item['id'] = f'native_{self.origin}_{index}'
+            check_proof = {}
+            if self._solver_created_checks and prefix_enabled():
+                from kernel_native_created_check import attest
+                check_proof = attest(runtime, self._solver_created_checks, created_paths,
+                                     calls, self.expected_binding)
+            self._created_check_target = check_proof.get("created_check", {}).get("path")
             self.journal.emit('native_batch_received', request_id=self.origin,
                               origin_snapshot_id=self.origin_snapshot,
                               origin_binding=self.expected_binding,
                               edit_authority_mode=edit_mode,
+                              **check_proof,
                               calls=calls, batch_size=self.size,
                               execution='ordered', history='normalized_assistant_tool_pairs', **self._lineage())
         if self.expected_binding is not None:
@@ -388,6 +402,12 @@ class NativeToolBatch:
                 if refusal is not None:
                     self.discard_pending("authority_menu_changed", menu_refusal=refusal)
                     return " ".join(refusal), []
+        if self._solver_created_checks:
+            from kernel_native_created_check import forget_stale_ownership
+            stale = forget_stale_ownership(runtime, self._solver_created_checks, self.pending[0])
+            if stale is not None and stale == self._created_check_target:
+                self.discard_pending("binding_changed_before_selection")
+                return "Queued test edit discarded because its file identity changed.", []
         call = self.pending.pop(0)
         self.inflight = call
         if self._rejected_edits:
@@ -470,14 +490,21 @@ class NativeToolBatch:
             )
         self._selected_menu_change = None
         self._note_same_file_edit(record, result, closed)
+        from kernel_native_prefix import enabled as prefix_enabled
+        from kernel_continuation_menu_authority import EDIT_TOOLS
+        created_check = None
+        if prefix_enabled() and result == "APPLIED" and (
+                tool == "file_create" or (tool == "str_replace" and self._solver_created_checks)):
+            from kernel_native_created_check import record_file_effect
+            from kernel_pilot import ACTIVE_RUNTIME
+            created_check = record_file_effect(ACTIVE_RUNTIME.get(), self._solver_created_checks,
+                                               self.inflight, record)
         if self._integrity_enabled():
-            self._record_closed_receipt(record, result)
+            self._record_closed_receipt(record, result, created_check=created_check)
         if self.inflight["function"]["name"] == "parallel" and self.pending:
             count = len(self.pending)
             self.discard_pending("parallel_batch_discarded", receipt_prefix="PARALLEL_BATCH_DISCARDED")
             self.journal.emit("parallel_batch_discarded", count=count)
-        from kernel_native_prefix import enabled as prefix_enabled
-        from kernel_continuation_menu_authority import EDIT_TOOLS
         shell_hold = None
         if tool == "shell" and prefix_enabled():
             from kernel_native_shell_calls import changed_paths, hold_reason, shell_receipt
@@ -1067,18 +1094,19 @@ class NativeToolBatch:
         normalized = "_".join(str(result).upper().split()) or "UNKNOWN_RESULT"
         return f"RESULT_{normalized}: {detail}"
 
-    def _record_closed_receipt(self, record: dict, result: object) -> None:
+    def _record_closed_receipt(self, record: dict, result: object, *,
+                               created_check: str | None = None) -> None:
         tool = str(self.inflight.get("function", {}).get("name", "")) if isinstance(
             self.inflight, dict) else ""
         status = check_stop_receipt_status(tool, record, closed_receipt_status(tool, result))
-        detail = ""
+        detail = CREATED_CHECK_HINT if created_check is not None else ""
         if tool == "parallel" and status == "APPLIED":
             observation = record.get("observation")
             if isinstance(observation, str):
                 detail = next((line for line in observation.splitlines()
                                if line.startswith("subframe_request_cap=") and
                                line.removeprefix("subframe_request_cap=").isdecimal()), "")
-        target = ""
+        target = created_check or ""
         if status != "APPLIED":
             from kernel_batch_independent_edits import (
                 FILE_EDIT_TOOLS,

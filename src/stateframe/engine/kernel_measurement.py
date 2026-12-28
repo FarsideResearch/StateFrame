@@ -33,6 +33,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 # The journal store owns the on-disk layout. The second group is re-exported for readers and
 # tests that historically reached the journal through this module.
@@ -64,6 +65,9 @@ from kernel_launch_identity_cost import (
     enforce_provider_body,
     reasoning_profile,
 )
+
+if TYPE_CHECKING:
+    from kernel_first_green_disclosure import _WitnessRed
 
 if __package__:
     from .kernel_turn_work_counters import (
@@ -3463,6 +3467,49 @@ def _reconcile_frame_journal_gate(capture: object, body: object) -> None:
         pass
 
 
+@dataclass(frozen=True, slots=True)
+class _WitnessWireConfirmation:
+    """The offers and immutable bytes of the successful physical attempt."""
+
+    runtime: object
+    rail: object
+    reds: tuple[_WitnessRed, ...]
+    wire: bytes
+    payload_hash: str
+    request_id: str
+    attempt_id: str
+
+    def settle(self, capture: RequestCapture, sent: Mapping[str, object],
+               received: Mapping[str, object]) -> None:
+        from kernel_request_kind import is_auxiliary
+
+        if (received.get("transport_attempt_id") != self.attempt_id
+                or sent.get("event_id") != self.attempt_id
+                or sent.get("payload_hash") != self.payload_hash
+                or sent.get("request_id") != self.request_id
+                or received.get("request_id") != self.request_id
+                or received.get("run_id") != capture.journal.run_id
+                or sent.get("run_id") != capture.journal.run_id
+                or capture.request_id != self.request_id
+                or getattr(self.runtime, "current_request_id", self.request_id) != self.request_id
+                or getattr(capture, "_wire_truth_runtime", None) is not self.runtime
+                or getattr(self.runtime, "_blind_witness_state", None) is not self.rail
+                or capture._expected_witness_reds is not self.reds
+                or is_auxiliary(capture)):
+            return
+
+        if __package__:
+            from .kernel_first_green_disclosure import settle_witness_reds
+        else:
+            from kernel_first_green_disclosure import settle_witness_reds
+
+        capture._expected_witness_reds = ()
+        settle_witness_reds(
+            self.runtime, capture.journal, self.reds, self.wire, json.loads(self.wire), self.request_id,
+            transport_attempt_id=self.attempt_id, response_event_id=str(received["event_id"]),
+        )
+
+
 class RequestCapture:
     def __init__(self, journal: AuditJournal, step: int, snapshot_id: str, *,
                  call_purpose: str | None = None,
@@ -3932,6 +3979,7 @@ class RequestCapture:
         from kernel_v43g_guard import (
             detect_response, degeneration_mode, response_journal_fields,
         )
+        self.degeneration_replan = False
         counts = self._v43g_note_usage(response)
         if getattr(side_call_contract, "tool_name", None) == CHECK_VALIDATOR_TOOL:
             # One review pays for one verdict. A cut is inconclusive, never a
@@ -4205,6 +4253,7 @@ class RequestCapture:
             provider_usage: ProviderUsageObservation | None = None,
             remote_request_timeout: float | None = None,
             stream_idle_gap: float | None = None,
+            witness_confirmation: list[_WitnessWireConfirmation] | None = None,
     ) -> tuple[dict, dict[str, object], int]:
         """Retry classified transport failures under the shared bounded policy.
 
@@ -4575,7 +4624,21 @@ class RequestCapture:
                 restate_delivery = restate_submission(self, wire)
             self._guard_retry_submission(attempt, attempt_reasons)
             final_wire_body = json.loads(wire)
+            witness_reds = getattr(self, "_expected_witness_reds", ())
+            witness_runtime = getattr(self, "_wire_truth_runtime", None)
+            witness_rail = getattr(witness_runtime, "_blind_witness_state", None)
             runtime = getattr(self, "completion_owner_runtime", None)
+            retained_runtime = witness_runtime or runtime
+            if getattr(retained_runtime, "_retained_example", None) is not None:
+                from kernel_retained_example import (
+                    SUBMISSION_KEY,
+                    advisory,
+                    mark_submission,
+                )
+
+                identity = advisory(mark_submission, retained_runtime, self.request_id, wire)
+                if identity is not None:
+                    submission_fields[SUBMISSION_KEY] = identity
             if (getattr(runtime, "native_batch", None) is not None
                     and getattr(runtime, "stateframe_greenlock_menu_authority_mode", "off") == "on"):
                 tools = final_wire_body.get("tools")
@@ -4610,8 +4673,10 @@ class RequestCapture:
                 reasoning_recovery_submission,
             )
             reasoning_recovery = reasoning_recovery_submission(self, final_wire_body)
+            # Keep the logical ID fixed across this attempt, independent of its timing metadata.
+            submitted_request_id = self.request_id
             sent = self.journal.emit(
-                "request_submitted", request_id=self.request_id, step=self.step,
+                "request_submitted", request_id=submitted_request_id, step=self.step,
                 socket_timeout_s=attempt_timeout, wall_timeout_s=attempt_wall_timeout,
                 absolute_deadline_monotonic=attempt_deadline,
                 hard_deadline_transport=attempt_deadline is not None,
@@ -4636,16 +4701,6 @@ class RequestCapture:
             _settle_wire_delivery(wire, self, self.request_id, submitted=True)
             from kernel_remaining_sites import shed_wire_offer
             shed_wire_offer(self.request_id, journal=self.journal, reason="fitter_cut")
-            witness_reds = getattr(self, "_expected_witness_reds", ())
-            if witness_reds:
-                if __package__:
-                    from .kernel_first_green_disclosure import settle_witness_reds
-                else:
-                    from kernel_first_green_disclosure import settle_witness_reds
-
-                settle_witness_reds(self._wire_truth_runtime, self.journal, witness_reds,
-                                    wire, final_wire_body, self.request_id)
-                self._expected_witness_reds = ()
             if reasoning_recovery is not None:
                 consume_reasoning_recovery(self.journal)
             if attempt == 0:
@@ -5866,6 +5921,13 @@ class RequestCapture:
                 meter = _request_token_meter(runtime, self)
                 meter.observe_provider_usage(
                     len(wire), provider_usage.read(response), body=final_wire_body, journal=self.journal)
+            if (witness_confirmation is not None and witness_reds
+                    and witness_runtime is not None and not is_auxiliary(self)):
+                witness_confirmation.append(_WitnessWireConfirmation(
+                    runtime=witness_runtime, rail=witness_rail, reds=witness_reds, wire=wire,
+                    payload_hash=str(submission_fields["payload_hash"]),
+                    request_id=submitted_request_id, attempt_id=str(sent["event_id"]),
+                ))
             return response, sent, started
 
         raise AssertionError("transport retry loop completed without a result")
@@ -8817,6 +8879,8 @@ class RequestCapture:
 
         provider_usage = ProviderUsageObservation()
 
+        witness_confirmation: list[_WitnessWireConfirmation] = []
+
         def provider_call():
             if provider_capabilities.dialect == "openai-strict":
                 from kernel_launch_identity_cost import assert_openai_chat_body
@@ -8877,7 +8941,8 @@ class RequestCapture:
                     provider_dialect=provider_capabilities.dialect,
                     provider_usage=provider_usage,
                     remote_request_timeout=remote_request_timeout,
-                    stream_idle_gap=remote_idle_gap_seconds() if streamed else None)
+                    stream_idle_gap=remote_idle_gap_seconds() if streamed else None,
+                    witness_confirmation=witness_confirmation)
             finally:
                 from kernel_completion_owner import finish_request_submission
                 finish_request_submission(wire_truth_runtime, request_id=self.request_id)
@@ -8970,6 +9035,13 @@ class RequestCapture:
             # provider owner composes with r120/r121's generic capture path.
             response_extensions = self._request_capture_response_extensions(
                 response, tools=body.get("tools"))
+            # A discarded replan can have a transport response. Persist the
+            # disposition so a checkpoint replay makes the same decision.
+            if "retained_example_wire" in sent:
+                response_extensions["retained_example_accepted"] = (
+                    not self.degeneration_replan
+                    and isinstance(response["choices"][0].get("message"), Mapping)
+                )
             from kernel_length_cutoff import (
                 REASONING_CUTOFF_SOURCE,
                 reasoning_cutoff_source,
@@ -9158,6 +9230,12 @@ class RequestCapture:
                     transport_attempt_id=sent["event_id"], step=self.step,
                     elapsed_ns=time.perf_counter_ns() - started, response=response,
                     accounting=accounting, **_journal_safe_fields(response_extensions))
+            choice = response["choices"][0]
+            # Transport records also close discarded replans and legacy replies
+            # whose choice lacks a chat message.
+            if (witness_confirmation and not self.degeneration_replan
+                    and isinstance(choice.get("message"), Mapping)):
+                witness_confirmation[0].settle(self, sent, received)
             delivery_runtime = (getattr(self, "_wire_truth_runtime", None)
                                 or getattr(self, "completion_owner_runtime", None))
             if delivery_runtime is not None:
@@ -9167,6 +9245,10 @@ class RequestCapture:
                 from kernel_step_contract import commit_environment_notice_delivery
                 commit_environment_notice_delivery(
                     delivery_runtime, getattr(self, "_evictfix_final_wire_messages", ()))
+                if getattr(delivery_runtime, "_retained_example", None) is not None:
+                    from kernel_retained_example import accept_response, advisory
+
+                    advisory(accept_response, delivery_runtime, sent, received)
             self._evictfix_final_wire_messages = None
             from kernel_cache_layout_candidate import commit_after_response
             commit_after_response(self)
@@ -9210,7 +9292,6 @@ class RequestCapture:
                 from kernel_plateau_stop import remember as remember_plateau_count
                 remember_plateau_count(self.journal, received)
             self.transport_attempt_id = sent["event_id"]
-            choice = response["choices"][0]
             if isinstance(choice, Mapping):
                 self.finish_reason = choice.get("finish_reason")
                 self.output_cap_hit = self.output_cap_hit or self.finish_reason == "length"

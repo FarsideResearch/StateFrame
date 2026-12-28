@@ -118,6 +118,24 @@ Task file-scope rules also recognize these closed gerund forms: `editing only PA
 - `--instructions[=FILE]`: project instructions, off by default. With no value, the repository's `AGENTS.md`, else `CLAUDE.md`; with a value, that file. `--no-instructions` states the default explicitly. See [Project instructions](#project-instructions).
 - On `resume`, `--replay-external` explicitly repeats recorded external operations before continuing.
 
+## Reviewing changed test coverage
+
+Suppose the agent writes a test for a zero quantity. The assertion fails. The agent edits the implementation, changes the example to a positive quantity and runs the same test again. A pass now tells you about the positive quantity. The original zero case still needs separate evidence.
+
+When visible check refresh is enabled, StateFrame can retain an assertion from an individually run, newly added pytest check. If its source changes or disappears, the model can receive a `Changed test coverage` advisory. StateFrame ties the observation to the executed test source and product revision. A result from an earlier product revision is identified as historical. The agent can reject an expectation that conflicts with your task.
+
+StateFrame can recheck the original example after a product edit only while the source is still present and unchanged, the caller's check selection covers it and the automatic check budget allows it. It never reconstructs a removed test. An exact passing result on the original example clears the reminder. A changed example cannot clear the earlier failure by name alone.
+
+In the journal, match `retained_example_wire` on `request_submitted` to the response with the corresponding `transport_attempt_id`. A true `retained_example_accepted` records a usable reply to that request. StateFrame can retry a clipped notice or one that received a discarded reply.
+
+## Auditing witness delivery
+
+StateFrame records delivery of a failing witness after a response is recorded for the exact send attempt. The complete failure observation must fit in a single piece of text in a user message on that attempt. The recorded check result must still be scheduled and match its source and the readable current workspace. If a retry sends different bytes, the attempt that produced the response is the one that counts. A failed send, an incomplete stream or a clipped observation leaves delivery pending.
+
+Repetitive replies that StateFrame discards during output-limit recovery and replies without a chat message object leave delivery pending even when the journal records a response. A capped reply that StateFrame keeps can still qualify if it meets the other delivery checks.
+
+In the [run journal](storage.md#what-a-run-stores), look for `witness_red_delivered` or `witness_red_reshown`. Match its `transport_attempt_id` with the `event_id` of `request_submitted` and its `response_event_id` with the `event_id` of `response_received`. The receipt establishes that the request carried the failure. To verify a repair, rerun the relevant check on the resulting files.
+
 ## Inputs used by visible checks
 
 Suppose a pytest check reads `expected.txt` to compare it with the program's output. Changing the expected text could make a broken program pass. When StateFrame pins that file as an input, an incomplete run that changes or removes it leaves the entire change for review, even if the final check passes. Look for `in_place_skipped` in `summary.json` and inspect `final.diff` in the run directory.
@@ -288,6 +306,8 @@ By default on Linux, each check has a private loopback interface; on macOS, chec
 The protection inventory covers existing `test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`, `*.spec.*`, `*_test.go`, `test*.sh`, `check*.sh`, and files under `tests/`, `test/` or `__tests__/`. That broader inventory keeps fixtures and test resources protected; default pytest selection uses only `test_*.py` and `*_test.py`. In `all` mode, the script that a generic command runs, `package.json`, `Makefile`, `Cargo.toml`, and Vitest, Jest and Playwright config files are protected too. Pytest's `all` mode retains its 0.2 protection. In `off` and `task`, each changed test is reported separately. Potentially removed assertions or tests, constant-true assertions, dropped Python predicate checks, new skip/xfail/only/todo markers and loosened comparisons are flagged by file and test. Python is checked with syntax analysis; other languages use a line heuristic, which can miss semantic changes. A run with a weakening finding includes it in the result line and summary.
 
 ### Which check files are locked
+
+With `--protect-tests all` on a pytest repository, a native two-action proposal can edit product code first and finish with one exact `str_replace` in a Python test this solver created using `file_create` in its current worker. The request must include the complete current test source, and the product edit must apply before the test edit can run. The test edit still passes ordinary scope, collection and verification checks. Original tests stay protected. A moved file or a test created by a shell command does not qualify.
 
 With `--protect-tests all` or `task`, StateFrame reads a generic `--test-cmd` the way it will be executed, locks the repository files it runs, and records their starting bytes. The start output names them on a `check file locked:` line. It follows:
 
