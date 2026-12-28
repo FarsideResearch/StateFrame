@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.61 (2026-12-28)
+
+- **Keep the source path when extraction splits a document.** Each fragment carries the original file path and its own UTF-8 byte count. The extraction request treats each fragment as project data.
+- **Show Markdown context for verified requirement quotes.** Before the first edit, a uniquely placed quote from one supported section can show its enclosing headings when the full chain fits. Fenced text, ambiguous matches and clipped excerpts keep the ordinary quote display when shown.
+- **Keep a run going when a shortened note reads like a completion claim.** StateFrame skips that note before saving it. The same validation still applies when loading a checkpoint.
+
 ## 0.12.60 (2026-12-28)
 
 - **Verify the same pytest cases on the parent revision.** When StateFrame uses a test it added as evidence, it replays the same selected file, class, test or parameter case from that file. Large supported selections use temporary storage for their argument list.

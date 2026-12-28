@@ -100,20 +100,24 @@ def _reply_cut_at_length(raw: object) -> bool:
     return getattr(raw, "finish_reason", None) == "length" and isinstance(
         getattr(raw, "text", None), str)
 
-# Both prompts describe observable requirements from the supplied task.
-BASE_PROMPT = (
-    "Read this feature request and extract EVERY behavior an implementation must satisfy, "
-    "as a list of obligations. "
-    "Each obligation is one checkable statement that a hidden acceptance test could assert. "
-    "Return ONLY a JSON array. Each item: {\"id\": \"O1\", \"clause\": <clause number or 'intro'>, "
+_OBLIGATION_ITEM = (
+    "{\"id\": \"O1\", \"clause\": <clause number or 'intro'>, "
     "\"obligation\": <one precise sentence>, "
     "\"check\": <how a test would verify it, one sentence>, "
     "\"source\": {\"quote\": <verbatim substring of this request>, "
     "\"clause\": <source clause anchor>}, "
     "\"why\": <one line of user impact if this obligation is missed>, "
     "\"kind\": <one of behavior|error|atomicity|idempotency|concurrency|time|"
-    "persistence|validation|compat|api>}. "
-    "The source quote must appear exactly in the request text."
+    "persistence|validation|compat|api>}."
+)
+# Both prompts describe observable requirements from the supplied task.
+BASE_PROMPT = (
+    "Read this feature request and extract EVERY behavior an implementation must satisfy, "
+    "as a list of obligations. "
+    "Each obligation is one checkable statement that a hidden acceptance test could assert. "
+    "Return ONLY a JSON array. Each item: "
+    + _OBLIGATION_ITEM
+    + " The source quote must appear exactly in the request text."
 )
 ATOMIC_PROMPT = (
     " Be exhaustive: split every numbered clause into its atomic obligations (one assertion each; a clause usually "
@@ -127,6 +131,15 @@ _DEPENDENCIES_FILES_PROMPT = (
     " For every obligation, also include \"depends_on\" as an array of obligation IDs it depends on (empty when none), "
     "and \"files\" as an array of repository-relative file paths that are directly relevant (empty when none). "
     "Return only the JSON array."
+)
+# Fragment packets previously omitted the document framing. Make room for it by
+# shortening repeated instructions, with the same item shape and atomic checks.
+_FRAGMENT_PROMPT = (
+    "Extract every required behavior as a checkable obligation. Return only a JSON array. Each item: "
+    + _OBLIGATION_ITEM
+    + ATOMIC_PROMPT
+    + ' Include "depends_on" (IDs of prerequisite obligations) and "files" (directly relevant '
+    "repository-relative paths) as arrays, empty if none."
 )
 _FEATURE_REQUEST = "\n\nFeature request:\n"
 
@@ -666,7 +679,8 @@ def _request_unit_rows(
     outcomes: list[str] = []
     for index, unit in enumerate(units):
         rows, outcome = _request_rows(
-            _prompt(_sources().unit_spec(spec_text, unit.text)), call=call, window=window, cap=cap,
+            _prompt(_sources().unit_spec(spec_text, unit.text), document_unit=unit),
+            call=call, window=window, cap=cap,
             journal=journal, budget={"max_tokens": first_ask}, empty_is_answer=True,
         )
         _journal_extract_diagnostic(journal, "spec_obligations_section", section=index + 1,
@@ -994,11 +1008,20 @@ def _with_sentence_fallback(outcome: str) -> str:
     }.get(outcome, outcome)
 
 
-def _prompt(task_text: str, *, missing: Sequence[str] = ()) -> str:
+def _prompt(task_text: str, *, missing: Sequence[str] = (),
+            document_unit: ExtractionUnit | None = None) -> str:
     sources = _sources()
-    framing = DOCUMENTS_ARE_DATA if sources.enabled() and sources.split_spec(task_text)[1] else ""
-    prompt = (BASE_PROMPT + ATOMIC_PROMPT + _DEPENDENCIES_FILES_PROMPT + framing
-              + _FEATURE_REQUEST + task_text)
+    # For the packer's own units, the source role comes from the host, not a
+    # second decode of their rendered payload.
+    has_documents = document_unit is not None or (
+        sources.enabled() and bool(sources.split_spec(task_text)[1])
+    )
+    framing = DOCUMENTS_ARE_DATA if has_documents else ""
+    prelude = (
+        _FRAGMENT_PROMPT if document_unit is not None and document_unit.has_fragments
+        else BASE_PROMPT + ATOMIC_PROMPT + _DEPENDENCIES_FILES_PROMPT
+    )
+    prompt = prelude + framing + _FEATURE_REQUEST + task_text
     if missing:
         repairs = "\n".join(f"clause {number} has no obligation; add its missing obligations." for number in missing)
         prompt += "\n\nCoverage repair:\n" + repairs + "\nReturn only a JSON array."

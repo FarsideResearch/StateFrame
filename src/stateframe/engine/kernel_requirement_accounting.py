@@ -7,9 +7,9 @@ product code first changes, this module renders the extracted quotes next to
 the ``open_requirement_ids`` wire fact and asks the model to account for each
 one in its plan before editing.
 
-Only verbatim quotes are shown, never the extractor's paraphrase. The text is
-information and a request: nothing parses, checks or enforces the model's
-answer, and nothing blocks or delays an edit.
+The list shows verbatim quotes and, when supported, their source headings.
+The block provides information and a request. It does not check the model's
+answer or delay edits.
 
 The block is the lowest-priority content of a request. Each request offers a
 ladder of forms ("rungs"), largest first; ``kernel_requirement_budget`` picks
@@ -26,6 +26,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
+if __package__:
+    from .kernel_requirement_heading_scope import HeadingRegion, heading_regions
+else:
+    from kernel_requirement_heading_scope import HeadingRegion, heading_regions
+
 BLOCK_OPEN = "[TASK REQUIREMENT SENTENCES]"
 BLOCK_CLOSE = "[/TASK REQUIREMENT SENTENCES]"
 TASK_HEADER = (
@@ -38,6 +43,10 @@ DOCUMENT_HEADER = (
     "engine's requirement extraction selected, each quoted verbatim. The list is the "
     "engine's extraction and may be incomplete; the task text and its documents are "
     "authoritative."
+)
+_DOCUMENT_CONTEXT_HEADER = (
+    "Verbatim task and document sentences. The originals are authoritative. "
+    "The list may be incomplete. Headings give context only."
 )
 ACCOUNTING_LINE = (
     "Before making edits, account for every item above by its T number in your plan, "
@@ -122,6 +131,7 @@ class Item:
     start: int
     in_document: bool
     placements: tuple[Placement, ...] = ()
+    headings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +139,7 @@ class _Spans:
     task_end: int
     documents: tuple[tuple[int, int], ...]
     parts: tuple[tuple[int, int, str], ...]
+    heading_regions: tuple[HeadingRegion, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,12 +182,15 @@ def _spans(spec_text: str) -> _Spans:
     task, blocks = split_spec(spec_text)
     task_end = len(task) if blocks or task != spec_text else len(spec_text)
     documents: list[tuple[int, int]] = []
+    heading_context: list[HeadingRegion] = []
     parts = _clause_parts(spec_text[:task_end])
     for block in blocks:
         start, end = int(block.start), int(block.end)
         note = _TRUNCATION_NOTE.search(spec_text, start, end)
         if note is not None:
             end = note.start()
+        elif block.path.lower().endswith((".md", ".markdown")):
+            heading_context.extend(heading_regions(spec_text, start, end))
         documents.append((start, end))
         sections = _sections(spec_text, block)
         for index, (section_start, label) in enumerate(sections):
@@ -187,7 +201,7 @@ def _spans(spec_text: str) -> _Spans:
                 text = text.split("\n", 1)[1] if "\n" in text else ""
             if text.strip():
                 parts.append((section_start, stop, label))
-    return _Spans(task_end, tuple(documents), tuple(parts))
+    return _Spans(task_end, tuple(documents), tuple(parts), tuple(heading_context))
 
 
 def _region(spans: _Spans, start: int, end: int) -> tuple[int, int, bool] | None:
@@ -367,16 +381,31 @@ def _row_source(row: object) -> object:
     return row.get("source") if isinstance(row, Mapping) else getattr(row, "source", None)
 
 
+def _has_independent_source(text: str, source: object, low: int, high: int) -> bool:
+    """Require one recorded literal inside the displayed interval."""
+    if not isinstance(source, Mapping):
+        return False
+    quote, start, end = (source.get(key) for key in ("quote", "start", "end"))
+    return (
+        isinstance(quote, str) and bool(quote.strip())
+        and type(start) is int and type(end) is int
+        and low <= start < end <= high and end - start == len(quote)
+        and text.find(quote) == start and text.find(quote, start + 1) < 0
+    )
+
+
 def extraction(spec_text: str, rows: Sequence[object]) -> Extraction:
     spans = _spans(spec_text)
     starts = [part[0] for part in spans.parts]
     first: dict[str, tuple[int, bool]] = {}
     placed: dict[str, dict[int, Placement]] = {}
+    unscoped: set[str] = set()
     covered: set[int] = set()
     ambiguous = 0
     unquoted = 0
     for row in rows:
-        shown = _shown_spans(spec_text, spans, _row_source(row))
+        source = _row_source(row)
+        shown = _shown_spans(spec_text, spans, source)
         if not shown:
             unquoted += 1
             continue
@@ -387,6 +416,9 @@ def extraction(spec_text: str, rows: Sequence[object]) -> Extraction:
         for start, end, in_document in shown:
             text = spec_text[start:end]
             first.setdefault(text, (start, in_document))
+            if (len(shown) > 1 or not in_document
+                    or not _has_independent_source(spec_text, source, start, end)):
+                unscoped.add(text)
             if len(shown) > 1:
                 continue
             index = bisect_right(starts, start) - 1
@@ -397,7 +429,13 @@ def extraction(spec_text: str, rows: Sequence[object]) -> Extraction:
     items: list[Item] = []
     for text, (start, in_document) in first.items():
         matches = tuple(placed.get(text, {}).values())
-        items.append(Item(text, start, in_document or any(p.in_document for p in matches), matches))
+        headings: tuple[str, ...] = ()
+        if len(matches) == 1 and text not in unscoped and len(text) <= MAX_QUOTE_CHARS:
+            (match,) = matches
+            headings = next((chain for low, high, chain in spans.heading_regions
+                             if low <= match.start < match.end <= high), ())
+        items.append(Item(text, start, in_document or any(p.in_document for p in matches),
+                          matches, headings))
     gaps = tuple(label for index, (_, _, label) in enumerate(spans.parts) if index not in covered)
     return Extraction(tuple(items), unquoted, gaps, spans.parts, ambiguous)
 
@@ -469,6 +507,33 @@ def item_lines(found: Extraction) -> list[str]:
     return lines
 
 
+def _add_heading_context(body: list[str], contexts: Mapping[int, tuple[int, tuple[str, ...]]],
+                         remaining: int) -> list[str]:
+    """Spend only bytes saved from the original document preamble and spare item space."""
+    budget = len(DOCUMENT_HEADER) - len(_DOCUMENT_CONTEXT_HEADER)
+    accepted: dict[int, str] = {}
+    for index, (number, headings) in contexts.items():
+        if sum(map(len, headings)) > min(remaining, budget):
+            continue
+        labels = ", ".join(_escaped_quote(heading) for heading in headings)
+        line = f"  T{number} source headings: {labels}"
+        size = len(line.encode("utf-8")) + 1
+        # JSON adds a two-byte line break. The quotes around the string are shared.
+        wire_size = len(json.dumps(line, ensure_ascii=True))
+        if max(size, wire_size) <= budget and size <= remaining:
+            budget -= max(size, wire_size)
+            remaining -= size
+            accepted[index] = line
+    if not accepted:
+        return body
+    scoped = [_DOCUMENT_CONTEXT_HEADER]
+    for index, line in enumerate(body[1:], start=1):
+        scoped.append(line)
+        if index in accepted:
+            scoped.append(accepted[index])
+    return scoped
+
+
 def render(found: Extraction, *, limit: int | None = None, show_sources: bool = True) -> str:
     """The block showing at most ``limit`` items (None: as many as the caps allow)."""
     unquoted_line = (
@@ -489,10 +554,13 @@ def render(found: Extraction, *, limit: int | None = None, show_sources: bool = 
     shown = found.items[:len(lines)]
     header = DOCUMENT_HEADER if any(item.in_document for item in shown) else TASK_HEADER
     body = [header]
+    contexts: dict[int, tuple[int, tuple[str, ...]]] = {}
     omitted_sources = 0
     remaining = MAX_ITEM_BYTES - sum(len(line.encode("utf-8")) + 1 for line in lines)
     for number, (line, item) in enumerate(zip(lines, shown, strict=True), start=1):
         body.append(line)
+        if item.headings:
+            contexts[len(body) - 1] = (number, item.headings)
         locations = _sources(number, item, found) if show_sources else None
         if locations:
             size = len(locations.encode("utf-8")) + 1
@@ -517,6 +585,8 @@ def render(found: Extraction, *, limit: int | None = None, show_sources: bool = 
     if found.gaps:
         body.append(_gap_line(found.gaps, ambiguous=bool(found.ambiguous)))
     body.append(ACCOUNTING_LINE)
+    if contexts and header == DOCUMENT_HEADER:
+        body = _add_heading_context(body, contexts, remaining)
     return _wrap(body)
 
 

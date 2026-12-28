@@ -258,10 +258,14 @@ def test_extraction_units_are_bounded_verbatim_and_deterministic(tmp_path):
     for index in range(12):
         assert f"Rule {index} holds" in joined
     for unit in units:
-        for line in unit.splitlines():
-            assert line in text or line.endswith("(part) ===")
         spec = sources.unit_spec(text, unit)
-        assert spec.startswith("Implement the guide.\n\n" + sources.DOCUMENTS_MARKER + "\n")
+        task, blocks = sources.split_spec(spec)
+        assert task == "Implement the guide."
+        assert blocks
+        for block in blocks:
+            assert block.path == "README.md"
+            for line in spec[block.start:block.end].splitlines():
+                assert line in text
 
 
 def test_small_documents_need_one_extraction_ask(tmp_path):
