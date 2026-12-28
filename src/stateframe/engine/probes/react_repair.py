@@ -6630,6 +6630,19 @@ _VISIBLE_CHECK_CAPTURE: ContextVar[tuple[dict[str, str], dict[str, tuple[str, st
     "witness_visible_check_capture", default=None)
 _VISIBLE_RECHECK: ContextVar[tuple[tuple[str, ...], float] | None] = ContextVar(
     "visible_no_break_check", default=None)
+_DEFER_SELECTOR_GREEN: ContextVar[list[object] | None] = ContextVar(
+    "defer_selector_green", default=None)
+
+
+def _selector_green(runtime: object, report: str) -> str:
+    """Do not consume first-green disclosure until all selected checks pass."""
+    deferred = _DEFER_SELECTOR_GREEN.get()
+    if deferred is not None:
+        if not deferred:
+            deferred.append(runtime)
+        return report
+    from kernel_first_green_disclosure import decorate_test_result
+    return decorate_test_result(runtime, report)
 
 
 def _public_node_in_scope(node: str, selectors: Sequence[str]) -> bool:
@@ -7764,9 +7777,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             and getattr(_runtime, "stateframe_first_green_disclosure_mode", "off") == "on"
             and _run_covers_declared_selectors(_runtime, row, targets)):
         # Coverage first: one passing selector of several is not the first green.
-        from kernel_first_green_disclosure import decorate_test_result
         with _profile_phase("final_result_enrichment"):
-            result = decorate_test_result(_runtime, result)
+            result = _selector_green(_runtime, result)
     from unit_planner_v2 import coalesce_observation
     return coalesce_observation(result + contested_text, p.stdout, p.returncode,
                                 complete=not _check_output_truncated,
@@ -7909,7 +7921,11 @@ def run_tests(root: pathlib.Path, fn: str, explicit: str | None,
                     + "\n" + _receipt.projected_observation)
         if _receipt.status == "NOT_RUN":
             return "pytest exit 4 — NOT_RUN"
-        return _receipt.projected_observation
+        # Unit projections may start with a passing child's report. Keep the
+        # frozen unit outcome alongside the unchanged projected text.
+        result = _UnitCheckText(_receipt.projected_observation)
+        result.unit_exit = _exit
+        return result
     if isinstance(row, Mapping) and row.get("runner_kind") == "generic":
         return _profiled_test_run(root, fn, explicit, rel_hint, row, cause_excerpt)
     if _VISIBLE_RECHECK.get() is not None:
@@ -7943,9 +7959,34 @@ def _profiled_test_run(root, fn, explicit, rel_hint, row, cause_excerpt):
             return _run_tests_impl(root, fn, explicit, rel_hint, row=row, **check_options)
 
 
+class _UnitCheckText(str):
+    unit_exit: int
+
+
 def _selector_exit_code(observation: str) -> int | None:
-    match = re.search(r"(?:pytest|check) exit (\d+)", observation)
+    """Only the host header can give a verdict, never a nested selector or stdout."""
+    if getattr(observation, "execution_stop", None) is not None:
+        return None
+    if isinstance(observation, _UnitCheckText):
+        return observation.unit_exit
+    match = re.match(r"(?:pytest|check) exit ([0-9]{1,10})(?=[:\s]|$)", observation)
     return int(match.group(1)) if match else None
+
+
+def _test_action_result(observation: str, runtime: object, first: int, root: pathlib.Path,
+                        selectors: Sequence[str], codes: tuple[int, ...] | None, *,
+                        explicit: bool, generic: bool) -> tuple[int | None, tuple[int, ...] | None, str | None]:
+    """Read the undecorated result. A nested explicit batch returns only its text."""
+    exit_code = _selector_exit_code(observation)
+    grouped = len(codes) > 1 if codes is not None else explicit
+    if (exit_code is not None or len(selectors) < 2 or not grouped or generic
+            or getattr(runtime, "_unit_policy", None) is not None):
+        return exit_code, codes, None
+    from kernel_selector_batch import stopped_batch
+    codes, proof = stopped_batch(runtime, first, root, selectors, codes)
+    # An explicit batch marker prevents a surviving single stop from settling
+    # an incompletely recorded group.
+    return None, codes, proof or ""
 
 
 def provider_dispatch_allowed(prepared: object) -> bool:
@@ -8210,7 +8251,7 @@ def _record_prepared_provider_not_dispatched(
 
 
 def _stopped_by_engine(observation: object) -> bool:
-    """True when a check observation is headed by the engine's bound-stop statement."""
+    """True when a check observation starts with the engine's stop statement."""
     from kernel_check_bound import stop_line
     return stop_line(str(observation)) is not None
 
@@ -8287,12 +8328,18 @@ def run_tests_for_selectors(root: pathlib.Path, fn: str, selectors: Sequence[str
     observations: list[str] = []
     gate_observations: list[str] = []
     codes: list[int] = []
-    for selector in selectors:
-        observation = run_tests(root, fn, selector, rel_hint, row=row)
-        code = _selector_exit_code(observation)
-        observations.append(f"[{selector}]\n{observation}")
-        gate_observations.append(observation)
-        codes.append(code if code is not None else -1)
+    deferred: list[object] = []
+    token = _DEFER_SELECTOR_GREEN.set(deferred) if len(selectors) > 1 else None
+    try:
+        for selector in selectors:
+            observation = run_tests(root, fn, selector, rel_hint, row=row)
+            code = _selector_exit_code(observation)
+            observations.append(f"[{selector}]\n{observation}")
+            gate_observations.append(observation)
+            codes.append(code if code is not None else -1)
+    finally:
+        if token is not None:
+            _DEFER_SELECTOR_GREEN.reset(token)
     if not codes:
         return coalesce_observation("no multi-file selectors supplied", "", None, complete=False), ()
     refused = [obs for obs in observations if obs.split("\n", 1)[-1].startswith(HOST_REFUSED_PREFIX)]
@@ -8323,6 +8370,8 @@ def run_tests_for_selectors(root: pathlib.Path, fn: str, selectors: Sequence[str
         aggregate = next(code for code in codes if code != 0)
     combined = (f"pytest exit {aggregate} — multi-selector oracle ({len(codes)} selectors)\n" +
                 "\n\n".join(observations))
+    if aggregate == 0 and deferred:
+        combined = _selector_green(deferred[0], combined)
     return coalesce_combined_observation(combined, gate_observations), tuple(codes)
 
 
@@ -12781,7 +12830,7 @@ def work(d, *, resume=None):
                 observation = run_tests(
                     root, fn, scratch_selector,
                     d["rel"], row=d)
-                match = re.search(r"pytest\s+exit\s+(-?\d+)", observation or "", re.I)
+                match = re.match(r"pytest\s+exit\s+(-?\d+)\b", observation or "", re.I)
                 return {
                     "observation": observation,
                     "exit_code": int(match.group(1)) if match else None,
@@ -18770,7 +18819,7 @@ def work(d, *, resume=None):
                                 if (root / i.split("::")[0]).exists())
                             _oobs = (run_tests(root, fn, _osel, d["rel"], row=d)
                                      if _osel else "")
-                            _oracle_green = "pytest exit 0" in _oobs
+                            _oracle_green = _selector_exit_code(_oobs) == 0
                             _oracle_targets_present = bool(_osel)
                         if _oracle_targets_present:
                             if not _oracle_green:
@@ -20370,6 +20419,7 @@ def work(d, *, resume=None):
                 )
                 from kernel_check_truth_adapter import receipt_ids, receipts_since
                 _test_check_ids = receipt_ids(measurement)
+                _test_batch_start = len(getattr(measurement, "test_receipts", ()) or ())
                 _sure_check_ids = None
                 if (getattr(measurement, "stateframe_get_sure_mode", "off") == "on"
                         and d.get("runner_kind") != "generic"):
@@ -20389,6 +20439,9 @@ def work(d, *, resume=None):
                     else:
                         obs = run_tests(root, fn, rest or None, d["rel"], row=d, **_check_options)
                         _test_codes = None
+                _test_exit, _test_codes, _test_batch_sha256 = _test_action_result(
+                    obs, measurement, _test_batch_start, root, _test_selectors, _test_codes,
+                    explicit=bool(rest), generic=d.get("runner_kind") == "generic")
                 _test_failure_phases = check_failure_phases(receipts_since(measurement, _test_check_ids))
                 _test_setup_only = bool(_test_failure_phases) and SETUP_FAILURE_PHASES.issuperset(
                     _test_failure_phases)
@@ -20438,8 +20491,7 @@ def work(d, *, resume=None):
                 # computed ~50 lines BELOW the receipt, so every test receipt carried the
                 # PREVIOUS run's verdict and anchor (stale-by-one). Hoisted here so the
                 # receipt, hypothesis-open, and nit-picker all see THIS run's truth.
-                _m_exit0 = re.search(r"(?:pytest|check) exit (\d+)", obs)
-                bolt.last_test_exit = int(_m_exit0.group(1)) if _m_exit0 else None
+                bolt.last_test_exit = _test_exit
                 if bolt.last_test_exit is not None:
                     from kernel_rejection_template_restrict import release_after_test_run
                     _active_capture = getattr(measurement, "_active_capture", None)
@@ -20493,11 +20545,12 @@ def work(d, *, resume=None):
                 # enumeration render the "you saw N, now M — investigate" card (the
                 # consistent accounting for the expectation ledger).
                 if (d.get("runner_kind") != "generic"
-                        and getattr(bolt, "expect", None) is not None and not _host_refused):
+                        and getattr(bolt, "expect", None) is not None and not _host_refused
+                        and bolt.last_test_exit is not None):
                     try:
                         from expectation_ledger import parse_pytest_result
                         _tsr = parse_pytest_result(
-                            obs, exit_code=bolt.last_test_exit or 0,
+                            obs, exit_code=bolt.last_test_exit,
                             scope=(rest or "full"), selected=[rest] if rest else [])
                         _eres = _observe_expectation_suite(
                             bolt.expect, _tsr, journal=measurement.journal,
@@ -20566,7 +20619,7 @@ def work(d, *, resume=None):
                     run_test_result_class = result_class(bolt.last_test_exit)
                 else:
                     run_test_result_class = (classify_run_test_exit(bolt.last_test_exit)
-                                             if host_registry
+                                             if host_registry or _stopped_by_engine(obs)
                                              else "GREEN" if bolt.last_test_exit == 0 else "RED")
                 if (os.environ.get("KERNEL_REAL04_UNKNOWN_TEST_REPAIR", "off").strip().lower()
                         != "off" and host_registry and not (_host_refused or _witness_collection_only)):
@@ -20580,6 +20633,8 @@ def work(d, *, resume=None):
                 bolt.receipt("test", rest or "bare-run", rest or "bare",
                              run_test_result_class,
                              anchor=_anch, test_output=obs,
+                             **({"test_batch_sha256": _test_batch_sha256}
+                                if _test_batch_sha256 is not None else {}),
                              **({"failure_phases": _test_failure_phases} if _test_failure_phases else {}))
                 if getattr(measurement, "structure_facts_mode", "off") == "on":
                     measurement.record_structure_test_facts(
@@ -20911,6 +20966,7 @@ def work(d, *, resume=None):
                             "kind": "test", "turn": step,
                             "result_class": ("GREEN" if bolt.last_test_green
                                              else "PARTIAL_PASS" if bolt.last_test_exit == 0
+                                             else "NO_VERDICT" if bolt.last_test_exit is None
                                              else "RED")})
                 except Exception:                                    # noqa: BLE001
                     pass

@@ -132,11 +132,17 @@ def _edit_is_productive(tool: str, observation: str) -> bool:
 
 
 def _test_is_green(observation: str) -> bool:
+    if getattr(observation, "execution_stop", None) is not None or getattr(observation, "unit_exit", 0) != 0:
+        return False
     text = str(observation or "").strip().lower()
+    from kernel_check_bound import stop_line
+    if stop_line(text) is not None:
+        return False
     if any(_contains_marker(text, marker) for marker in ("not green", "failed", "error")):
         return False
+    if text.startswith(("pytest exit ", "check exit ")):
+        return bool(re.match(r"pytest exit 0\b", text))
     return (_contains_marker(text, "green")
-            or _contains_marker(text, "pytest exit 0")
             or re.match(r"^ok(?:$|[\s.,:;!])", text) is not None)
 
 
