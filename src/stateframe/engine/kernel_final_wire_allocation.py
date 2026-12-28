@@ -727,6 +727,10 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
 
         # Carried blocks land before the newest user suffix, never inside it.
         queue_length_stop_note(candidate.journal, request_id=candidate.request_id)
+        if getattr(runtime, "_retained_example", None) is not None:
+            from kernel_retained_example import advisory, queue
+
+            advisory(queue, runtime, candidate.request_id)
 
     if (call_purpose in SOLVER_PURPOSES
             and getattr(runtime, "stateframe_refusal_compact_mode", "off") == "on"):

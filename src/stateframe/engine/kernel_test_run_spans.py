@@ -600,7 +600,8 @@ def _build_report(exit_code):
         "deselected_count": counts["deselected"],
         **({"pytest_calls": _plugin.call_count, "setup_skips": _plugin.setup_skips,
             "setup_xfailed": _plugin.setup_xfailed}
-           if counts["skipped"] or counts["xfailed"] or counts["xpassed"] else {}),
+           if (_execution_id.startswith("retained-example:")
+               or counts["skipped"] or counts["xfailed"] or counts["xpassed"]) else {}),
         "selected_nodeids_sha256": _hashlib.sha256("\0".join(selected).encode()).hexdigest(),
         "outcomes_sha256": _hashlib.sha256(
             "\0".join(nodeid + "\0" + outcome for nodeid, outcome in outcome_rows).encode()

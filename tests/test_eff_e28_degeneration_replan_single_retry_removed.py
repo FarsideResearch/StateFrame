@@ -29,6 +29,7 @@ class ProviderFixture:
     def __init__(self, *, terminal_done=False):
         self.posts = []
         self.terminal_done = terminal_done
+        self.witness_author_attempt = None
         self.journal = SimpleNamespace(emit=lambda *args, **kwargs: {"event_id": "detected"})
 
     def send(self, body, endpoint, key, **kwargs):

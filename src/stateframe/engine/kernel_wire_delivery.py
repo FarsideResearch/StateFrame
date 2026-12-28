@@ -39,6 +39,7 @@ class _RequestContent:
     # Run-wide blocks only: rebuild ``source`` for the request being frozen, or drop it with None.
     revise: Callable[[str], str | None] | None = None
     source: str = ""
+    settle_at_submission: bool = True
 
 
 _PENDING: list[Expectation] = []
@@ -57,7 +58,7 @@ def expect(name: str, marker: str, *, content_bytes: int, **detail: object) -> E
 def pending() -> tuple[Expectation, ...]:
     return (*_PENDING, *(item.expectation for item in _CARRY),
             *(item.expectation for group in _REQUEST_CONTENT.values()
-              for item in group.values() if not item.expectation.delivered))
+              for item in group.values() if item.settle_at_submission and not item.expectation.delivered))
 
 
 def reset() -> None:
@@ -88,7 +89,8 @@ def settle(wire: bytes, *, call_purpose: object, journal: object, request_id: st
             delivery = _CarriedRequest(_offered(request_id), ())
             if request_id is not None:
                 _CARRIED[request_id] = delivery
-        waiting = [block for block in delivery.offered if not block.expectation.delivered]
+        waiting = [block for block in delivery.offered
+                   if block.settle_at_submission and not block.expectation.delivered]
         if waiting:
             messages = _message_texts(wire)
             present = {id(block) for block in waiting
@@ -169,19 +171,34 @@ _CARRIED: dict[str | None, _CarriedRequest] = {}
 
 def carry(name: str, text: str, *, marker: str | None = None, request_id: str | None = None,
           on_delivery: Callable[[], None] | None = None,
-          revise: Callable[[str], str | None] | None = None, **detail: object) -> Expectation | None:
+          revise: Callable[[str], str | None] | None = None,
+          settle_at_submission: bool = True, **detail: object) -> Expectation | None:
     """Register a complete block for a specific solver request or the next solver send."""
     text = str(text or "").strip()
     if not text:
         return None
+    if not settle_at_submission and (not request_id or on_delivery is not None or revise is not None):
+        raise ValueError("response-owned content must be request-local and have no submission callback")
     first = marker or text.splitlines()[0][:160]
     expectation = Expectation(name, first.encode("utf-8"), len(text.encode("utf-8")), dict(detail))
-    block = _RequestContent(text, expectation, on_delivery, revise=revise, source=text)
+    block = _RequestContent(text, expectation, on_delivery, revise=revise, source=text,
+                            settle_at_submission=settle_at_submission)
     if request_id:
         slot = _REQUEST_CONTENT.setdefault(request_id, {}).setdefault(name, block)
         return slot.expectation
     _CARRY.append(block)
     return expectation
+
+
+def response_owned_block_present(name: str, text: str, wire: bytes, *, request_id: str) -> bool:
+    """Confirm the fitter actually inserted the offered block in this final wire."""
+    delivery = _CARRIED.get(request_id)
+    if delivery is None or not any(
+        not block.settle_at_submission and block.expectation.name == name and block.text == text
+        for block in delivery.inserted
+    ):
+        return False
+    return any(text in message for message in _message_texts(wire))
 
 
 @dataclass

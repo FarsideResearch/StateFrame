@@ -83,6 +83,14 @@ The run records the results
 of any witness checks it generated during verification. A witness failure
 can include the file and line reached by the check.
 
+If you need to see whether a request carried a failing witness, look for the
+receipt linked to that request's response. Rerun a relevant check on the
+resulting files to confirm the repair. [Auditing witness delivery](docs/guide/running.md#auditing-witness-delivery)
+
+If you see `Changed test coverage`, compare the earlier assertion with your
+request. When the expected behavior still applies, verify that example on
+the current code. A rewritten test can pass while missing the original case.
+
 If StateFrame refuses a behavior probe with `UNRUNNABLE`, read the reason in
 the reply. The probe did not run. Use a project test or a manual check to
 verify the affected requirement before applying the result. If the clause ID

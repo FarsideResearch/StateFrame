@@ -218,7 +218,10 @@ def validate(evidence, state, data):
         if number == index:
             if switch:
                 _require_independent_of_rejected(names[number], args[number], rejected)
-            sources.apply(names[number], args[number], number, pending=True)
+            from kernel_native_created_check import verify_final
+            if not verify_final(batch, payload, expected, number, names, args,
+                                final_delivery=final_delivery):
+                sources.apply(names[number], args[number], number, pending=True)
             require(selection["event_id"] == selected["event_id"], "wrong selected index")
             break
         closed = one([e for e in events if e["kind"] == "native_batch_action_closed"

@@ -58,6 +58,14 @@ The older `STATEFRAME_FRESH_EYES` option added one model call at the first compl
 
 ## Specification extraction and witness execution
 
+The changed-coverage reminder tracks one recent assertion from a new Python test. It can miss a failure when the check runs as part of a larger suite, when its context changes or when the notice cannot fit in the request. An observation from an earlier product revision leaves the current outcome unknown. A reminder cannot certify a repair or block submission.
+
+An edit to a test at the end of a two-action proposal requires evidence that the current worker created the file. A fresh worker after a restart may lack that evidence. Inspect the individual edit results before retrying. A refused test edit can follow a successful product edit.
+
+When StateFrame cannot verify that the workspace still matches a failing witness, it leaves delivery pending. An interruption between recording the response and recording witness delivery can also leave the witness pending. Resume suppresses a repeat send for a response it has already recorded. A delivery receipt establishes that the request carried the failure. Confirm any repair by rerunning the check on the resulting files. [Auditing witness delivery](docs/guide/running.md#auditing-witness-delivery)
+
+A response can be recorded when recovery discards a repetitive reply at the output limit or when the reply has no chat message object. Those replies do not earn a witness delivery receipt. Other replies at the output limit can still qualify.
+
 A refused behavior witness does not verify the clause. The reply carries the reason code. If including the submitted clause ID would make the reply too long, its field is empty. The run journal keeps the submitted ID and records settlement when enabled.
 
 The generated async check reader skips an explicit source encoding declaration, a byte order mark or an ambiguous encoding comment at the start of a file. Ordinary uses of `encoding` in code and docstrings are allowed.

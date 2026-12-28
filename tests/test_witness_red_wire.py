@@ -76,7 +76,7 @@ def _install_test_witness_producer():
     sys.modules[fake.__name__] = fake
     exec({FAKE.read_text()!r}, vars(fake))
     assert producer.mode() == {(mode or 'off')!r}
-    producer.reds_are_current = lambda runtime: True
+    producer.reds_are_current = lambda runtime, *, require_root=False: True
     producer.pending_product_reds = fake.pending_product_reds
     producer.mark_delivered = fake.mark_delivered
     return fake
