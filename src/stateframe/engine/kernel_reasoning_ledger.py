@@ -281,20 +281,25 @@ def extract_claims(reasoning: str, *, turn: int, revision: str) -> list[Claim]:
 
     ``id``/``seq`` are provisional ("t<turn>.<n>"); ReasoningLedger re-stamps them on admission.
     """
-    by_kind: dict[str, list[str]] = {kind: [] for kind in CLAIM_KINDS}
-    for sentence in _sentences(reasoning):
+    sentences = _sentences(reasoning)
+    order = {sentence: index for index, sentence in enumerate(sentences)}
+    by_kind: dict[str, list[tuple[int, str, str, str]]] = {kind: [] for kind in CLAIM_KINDS}
+    for sentence in sentences:
         kind = classify_sentence(sentence)
-        if kind is not None:
-            by_kind[kind].append(sentence)
-    picked: list[tuple[int, str, str]] = []
-    order = {sentence: index for index, sentence in enumerate(_sentences(reasoning))}
+        if kind is None:
+            continue
+        text = _clip(sentence, MAX_CLAIM_TEXT)
+        # Whitespace folding or clipping can create a done-like phrase in the stored text.
+        if _DONE_RE.search(text):
+            continue
+        by_kind[kind].append((order[sentence], kind, sentence, text))
+    picked: list[tuple[int, str, str, str]] = []
     for kind in CLAIM_KINDS:
-        for sentence in by_kind[kind][-PER_RESPONSE[kind]:]:
-            picked.append((order.get(sentence, 0), kind, sentence))
+        picked.extend(by_kind[kind][-PER_RESPONSE[kind]:])
     picked.sort()
     claims: list[Claim] = []
-    for index, (_pos, kind, sentence) in enumerate(picked):
-        claim = Claim(id=f"t{int(turn)}.{index}", kind=kind, text=_clip(sentence, MAX_CLAIM_TEXT),
+    for index, (_pos, kind, sentence, text) in enumerate(picked):
+        claim = Claim(id=f"t{int(turn)}.{index}", kind=kind, text=text,
                       turn=int(turn), revision=str(revision), footprint=footprint_of(sentence))
         claim.validate()
         claims.append(claim)

@@ -98,6 +98,12 @@ If a generated check expects a result without support in the task or visible tes
 
 With `STATEFRAME_REQUIREMENT_ACCOUNTING` on, as in the hosted profile, until the first edit is applied each main request lists the task sentences that requirement extraction selected and asks the model to account for each one in its plan. The list is only as complete as the extraction: an item without a verbatim task sentence is counted but not shown, and a long list is cut to fit with a count of the hidden items. The list ends with the first applied edit, including an edit to a test file; a write made only through the shell does not end it. Until then it can add up to about 26 KB to each main request. When a turn is cut by the output limit with no tool call, the next request keeps the start of that turn's reasoning and its reply text. A cut turn that contains a tool call keeps the previous behaviour, so an accounting written in it is lost.
 
+Heading context in this list uses unindented `#`-style headings in Markdown files. The quote must
+have a single exact match in the task and selected text, with its recorded position inside one
+supported section. The full heading chain must fit. Fenced text, underlined headings, unsupported
+containers, ambiguous source matches, and clipped documents or quotes use the ordinary quote display
+when shown.
+
 ## Following up in chat
 
 Chat passes the current file changes and the last retained result to the model. It can use file names to locate previous work. It does not carry forward a transcript of your requests. Repeat any earlier instructions that still apply. Text you paste into a new request counts as part of that request, even if it looks like a session record.

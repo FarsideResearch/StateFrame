@@ -507,10 +507,14 @@ def _cut_utf8(data: bytes, limit: int, size: int) -> bytes:
     return cut
 
 
+def _block_header(path: str, content: str) -> str:
+    return f"=== {path} ({len(content.encode('utf-8'))} bytes) ===\n"
+
+
 def _block(path: str, content: str) -> str:
     if content and not content.endswith("\n"):
         content += "\n"
-    return f"=== {path} ({len(content.encode('utf-8'))} bytes) ===\n{content}"
+    return _block_header(path, content) + content
 
 
 def render(task_text: str, documents: Sequence[tuple[str, str]], omitted: Sequence[str] = ()) -> str:
@@ -774,6 +778,7 @@ class ExtractionUnit:
     text: str
     # (start in rendered unit, start in spec, exclusive end in spec), excluding headers.
     spans: tuple[tuple[int, int, int], ...]
+    has_fragments: bool = False
 
 
 def extraction_units(text: str, *, target: int | None = None,
@@ -814,19 +819,34 @@ def document_quote_start(text: str, quote: str, unit: ExtractionUnit | None = No
     task, blocks = split_spec(text)
     if not blocks or not quote.strip() or quote in task:
         return None
-    visible = unit_spec(text, unit.text) if unit is not None else text
-    first = visible.find(quote)
-    if first < 0 or visible.find(quote, first + 1) >= 0:
-        return None
-    start = first
-    if unit is not None:
-        local = first - (len(visible) - len(unit.text))
+    if unit is not None and unit.has_fragments:
+        # A generated length header can itself spell a quote from the file.
+        # Only the immutable source spans can supply or duplicate that quote.
+        start = None
         for offset, low, high in unit.spans:
-            start = low + local - offset
-            if low <= start and start + len(quote) <= high:
-                break
-        else:
+            stop = offset + high - low
+            first = unit.text.find(quote, offset, stop)
+            if first < 0:
+                continue
+            if start is not None or unit.text.find(quote, first + 1, stop) >= 0:
+                return None
+            start = low + first - offset
+        if start is None:
             return None
+    else:
+        visible = unit_spec(text, unit.text) if unit is not None else text
+        first = visible.find(quote)
+        if first < 0 or visible.find(quote, first + 1) >= 0:
+            return None
+        start = first
+        if unit is not None:
+            local = first - (len(visible) - len(unit.text))
+            for offset, low, high in unit.spans:
+                start = low + local - offset
+                if low <= start and start + len(quote) <= high:
+                    break
+            else:
+                return None
     end = start + len(quote)
     for block in blocks:
         if block.start <= start and end <= block.end:
@@ -862,15 +882,20 @@ def _render_unit(text: str, blocks: Sequence[DocumentBlock],
     parts: list[str] = []
     spans: list[tuple[int, int, int]] = []
     cursor = 0
+    has_fragments = False
     for index, start, end in unit:
         block = blocks[index]
-        header = (text[block.header_start:block.start] if start == block.start
-                  else f"=== {block.path} (part) ===\n")
-        parts.extend((header, text[start:end]))
+        content = text[start:end]
+        if start == block.start and end == block.end:
+            header = text[block.header_start:block.start]
+        else:
+            header = _block_header(block.path, content)
+            has_fragments = True
+        parts.extend((header, content))
         cursor += len(header)
         spans.append((cursor, start, end))
         cursor += end - start
-    return ExtractionUnit("".join(parts), tuple(spans))
+    return ExtractionUnit("".join(parts), tuple(spans), has_fragments=has_fragments)
 
 
 def unit_spec(text: str, unit: str) -> str:
