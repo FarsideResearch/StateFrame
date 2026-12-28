@@ -10,6 +10,7 @@ import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Sequence
 
 from kernel_execution_policy import MAX_ARGV_BYTES, MAX_ARGV_ITEMS
@@ -43,12 +44,14 @@ def is_pytest(prefix: Sequence[str]) -> bool:
 
 
 def bounded_argv(prefix: Sequence[str], targets: Sequence[str], workdir: Path | str, *,
-                 force: bool = False) -> BoundedArgv:
+                 force: bool = False, private_argfile: bool = False) -> BoundedArgv:
     """Return prefix+targets, or prefix+['@<argfile>'] for an over-bound pytest selection.
 
     The argfile path is relative to ``workdir`` (the check's cwd), content-addressed,
     one target per line, so reruns are deterministic and idempotent. ``force`` selects the
     args file even when the bare command fits (a wrapper around it is what overflows).
+    A caller that owns a temporary workdir can use ``private_argfile`` to bypass
+    the workdir's ordinary spool and place the file in a fresh private directory.
     """
     prefix, targets = [str(p) for p in prefix], [str(t) for t in targets]
     full = prefix + targets
@@ -61,15 +64,22 @@ def bounded_argv(prefix: Sequence[str], targets: Sequence[str], workdir: Path | 
         _check_target(target, root)
     body = "".join(t + "\n" for t in targets)
     digest = hashlib.sha256(body.encode()).hexdigest()
-    rel = ARGFILE_DIR / (digest[:16] + ".args")
-    path = root / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Host-written on every check, never reused: whatever sits at this path
-    # (possibly planted by the model) is replaced atomically, then made read-only.
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(body)
-    os.chmod(tmp, 0o444)
-    tmp.replace(path)
+    if private_argfile:
+        directory = Path(mkdtemp(prefix=".stateframe-parent-args-", dir=root))
+        path = directory / "selection.args"
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(body)
+        path.chmod(0o444)
+        rel = path.relative_to(root)
+    else:
+        rel = ARGFILE_DIR / (digest[:16] + ".args")
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Host-written on every check, never reused: make each replacement read-only.
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(body)
+        os.chmod(tmp, 0o444)
+        tmp.replace(path)
     argv = prefix + ["@" + rel.as_posix()]
     if not fits(argv):
         raise unbounded_error(argv)

@@ -86,10 +86,11 @@ class AuthoredWitnessRefreshTests(unittest.TestCase):
             cwd=root, text=True, capture_output=True, check=False, timeout=5)
 
     def _replay_parent(self, runtime, *, root, command, environment, test_path,
-                       parent, current):
+                       parent, current, test_selectors):
         self.assertIs(runtime, self.runtime)
         self.assertEqual(root, self.root)
         self.assertEqual(test_path, self.test_path)
+        self.assertEqual(test_selectors, [self.test_path])
         result = self._execute(self.parent_root, command, environment)
         return {
             "outcome": "PASS" if result.returncode == 0 else "BEHAVIOR_FAIL",

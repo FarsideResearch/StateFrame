@@ -12,10 +12,10 @@ content differs from the parent binding):
 (a) the test source references the row's entry symbol (or a declared entrypoint);
 (c) the host's own test run of that file on the CURRENT candidate passed (exit 0,
     the file was a target of the run, >=1 test reached, no ``-k`` filter);
-(b) the host replays the SAME command and the SAME file against a reconstructed
-    PARENT tree (current workspace copy, every changed product file restored from
-    the task row's ``parent_src`` and verified hash-equal to the parent binding,
-    every added file removed) and it FAILS for a behaviour reason.  An
+(b) the host replays the SAME command with that file's selected targets against
+    a reconstructed PARENT tree (current workspace copy, every changed product
+    file restored from the task row's ``parent_src`` and verified hash-equal to
+    the parent binding, every added file removed) and it FAILS for a behaviour reason.  An
     ImportError/AttributeError/NameError naming the entry symbol is accepted as
     the witness ``ABSENCE_ON_PARENT`` (NEW_BEHAVIOR rows only); any other
     environment/collection failure is not a witness.
@@ -222,10 +222,16 @@ def _retarget(value: str, root: str, replacement: str) -> str:
 
 def replay_on_parent(runtime: object, *, root: Path, command: Sequence[object],
                      environment: Mapping[str, str] | None, test_path: str,
-                     parent: Mapping[str, object], current: Mapping[str, object]
+                     parent: Mapping[str, object], current: Mapping[str, object],
+                     test_selectors: Sequence[str] = (),
                      ) -> dict[str, object]:
-    """Run the host's own test command for ``test_path`` against the parent tree."""
-    from kernel_check_watchdog import check_watchdog_config, execution_stop_outcome, validate_execution_stop
+    """Keep ``test_path`` in the parent tree and replay its admitted selectors together."""
+    from kernel_check_argv import bounded_argv, is_pytest, split_selection
+    from kernel_check_watchdog import (
+        check_watchdog_config,
+        execution_stop_outcome,
+        validate_execution_stop,
+    )
     from kernel_execution_policy import check_cpu_backstop_seconds, run_sandboxed
     from kernel_reprospec import _run_result
     if not command:
@@ -242,11 +248,23 @@ def replay_on_parent(runtime: object, *, root: Path, command: Sequence[object],
         if reason is not None:
             return {"outcome": "ENVIRONMENT", "reason": reason}
         replacement = str(destination)
-        argv = [_retarget(str(item), resolved_root, replacement) for item in command]
-        argv.append(test_path)   # cwd is the parent tree; relative works for every runner
+        argv = [str(item) for item in command]
+        # Live checks supply a runner prefix. Replace any selection in an archived argv.
+        if "--" in argv:
+            argv = argv[:argv.index("--") + 1]
+        elif is_pytest(argv):
+            argv, _ = split_selection(argv, root)
+            argv.append("--")
+        elif any("::" in selector for selector in test_selectors):
+            argv.append("--")
+        argv = [_retarget(item, resolved_root, replacement) for item in argv]
+        # Canonical workspace paths can start with characters that pytest pre-scans.
+        targets = ["./" + target if target.startswith(("-", "@")) else target
+                   for target in (test_selectors or (test_path,))]
         env = ({str(k): _retarget(str(v), resolved_root, replacement)
                 for k, v in environment.items()} if environment is not None else None)
         try:
+            argv = bounded_argv(argv, targets, destination, private_argfile=True).argv
             result = run_sandboxed(argv, destination, env=env, timeout=None,
                                    check_watchdog=check_watchdog_config(),
                                    cpu_seconds=check_cpu_backstop_seconds(), output_limit=256 * 1024)
@@ -386,7 +404,12 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
         return None
     root = Path(getattr(getattr(runtime, "owner", None), "root", ""))
     from kernel_public_evidence import public_check_files
-    targeted = set(public_check_files(root, [str(item) for item in selectors]))
+    selected_by_file: dict[str, list[str]] = {}
+    for item in selectors:
+        selector = str(item)
+        _, separator, node = selector.partition("::")
+        for path in public_check_files(root, [selector]):
+            selected_by_file.setdefault(path, []).append(path + separator + node)
     filtered = any("::filtered[" in str(item) for item in selectors)
     store = _store(runtime)
     candidate_revision = str(binding.get("product_revision") or "")
@@ -397,13 +420,13 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
     if exit_code != 0:
         # A failing run of an authored file retires its receipts (stale candidate).
         for receipt_id in [rid for rid, rec in store.items()
-                           if rec.get("test_path") in targeted]:
+                           if rec.get("test_path") in selected_by_file]:
             store.pop(receipt_id, None)
             _emit(runtime, "authored_witness_retired", receipt_id=receipt_id)
         return None
     if filtered or not binding_stable or not candidate_revision:
         return None
-    eligible = [(path, sha) for path, sha in sorted(authored.items()) if path in targeted]
+    eligible = [(path, sha) for path, sha in sorted(authored.items()) if path in selected_by_file]
     if not eligible:
         return None
     tests_seen = re.search(r"\b(\d+) passed\b|Ran\s+([1-9]\d*)\s+tests?", str(observation or ""))
@@ -467,7 +490,8 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
             continue
         if parent_result is None:
             replay = replay_on_parent(runtime, root=root, command=command, environment=environment,
-                                      test_path=path, parent=parent, current=binding)
+                                      test_path=path, parent=parent, current=binding,
+                                      test_selectors=selected_by_file[path])
             witness_kind = classify_parent(replay, names, added_modules(parent, binding))
             verdict["parent"] = {key: replay.get(key) for key in (
                 "outcome", "exit_code", "tests", "failure_phase", "reason")}
