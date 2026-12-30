@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.64 (2026-12-30)
+
+- **Paths in command output work in the next command.** Shell output showed the project folder as `<run>/worker/...`, a path that does not exist inside the sandbox. Models copied it into `cd` and the command failed. The project folder is now shown as `.`, in foreground commands and background jobs. Paths stay as they are when `STATEFRAME_SHELL_STATE` is on, because a command can then start in another folder.
+- **`pytest -q tests` checks the `tests` directory.** StateFrame read `tests` as the value of `-q`. If the starting code also failed to import, `done` could be refused every time with `file or directory not found: declared pytest selection`, even when all tests passed. The directory is now read as the target, also after joined short options such as `-qrA` and options that carry their value such as `-n4`. One case is stricter. If the starting code cannot be imported and the task names only an API, a failing test elsewhere in `tests` now refuses `done`, because your command includes it.
+
 ## 0.12.63 (2026-12-30)
 
 - **Keep the actual refusal after shell inspection.** A successful command that leaves the workspace and the run's Python environment unchanged stays in the tool's reply and is omitted from the refusal summary when StateFrame can verify its full recorded observation. Earlier refusals stay visible.

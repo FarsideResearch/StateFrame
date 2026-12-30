@@ -37,6 +37,8 @@ Stop a run with Ctrl-C, also while the model is answering, and continue it with 
 
 With no endpoint flags, `stateframe run` uses the default `hosted` profile: export `DEEPINFRA_API_KEY` and go. To use a local server like the example above, add `--profile r2hc3`. For another hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.
 
+Command output shows your project folder as `.`, so a path in it works in the next command.
+
 For a pytest task that depends on a project document, name the file and the sections you want checked. For example, ask the hosted profile to “Handle blank rows as specified in Imports. Handle blank rows as specified in Exports. Follow `docs/format.md`.”
 Before the first edit, the hosted request can include a quote's Markdown headings when StateFrame can locate the quote uniquely in one supported section.
 

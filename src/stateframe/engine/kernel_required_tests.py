@@ -1303,9 +1303,46 @@ _PYTEST_VALUE_OPTIONS = {
 }
 
 
+# Options that never take the next argument, so a bare word after one is a target such as ``tests``.
+_PYTEST_FLAG_OPTIONS = {
+    "--quiet", "--verbose", "--exitfirst", "--showlocals", "--no-showlocals", "--no-header", "--no-summary",
+    "--lf", "--last-failed", "--ff", "--failed-first", "--nf", "--new-first", "--sw", "--stepwise",
+    "--sw-skip", "--stepwise-skip", "--strict", "--strict-markers", "--strict-config", "--runxfail",
+    "--full-trace", "--disable-warnings", "--disable-pytest-warnings", "--cache-clear", "--pyargs",
+    "--noconftest", "--keep-duplicates", "--continue-on-collection-errors", "--collect-in-virtualenv",
+    "--doctest-modules", "--doctest-ignore-import-errors", "--doctest-continue-on-failure",
+    "--setup-show", "--setup-only", "--setup-plan", "--co", "--collect-only", "--pdb", "--trace",
+    "--trace-config", "--fixtures", "--fixtures-per-test", "--markers", "--stepwise-reset", "--sw-reset",
+    "--no-fold-skipped", "--force-short-summary", "--xfail-tb", "--disable-plugin-autoload",
+    "--no-cov", "--no-cov-on-fail", "--cov-branch", "--cov-append", "--cov-reset",
+    "--forked", "--looponfail", "--benchmark-only", "--benchmark-skip", "--benchmark-disable",
+}
+_PYTEST_SHORT_FLAGS = frozenset("qvxslhVfd")
+_PYTEST_SHORT_VALUES = frozenset("kmcpnWor")
+
+
 def _looks_like_pytest_target(value):
     return ("::" in value or "/" in value or "\\" in value
             or value.endswith((".py", ".pyc")))
+
+
+def _pytest_option_complete(token):
+    """Whether ``token`` already holds everything it takes; None when the option is unknown.
+
+    Short options can be joined (``-qrA``) and can carry their value (``-n4``, ``-pno:x``).
+    """
+    if "=" in token or token in _PYTEST_FLAG_OPTIONS:
+        return True
+    if token in _PYTEST_VALUE_OPTIONS:
+        return False
+    if token.startswith("--"):
+        return None
+    for position, letter in enumerate(token[1:], 2):
+        if letter in _PYTEST_SHORT_VALUES:
+            return position < len(token)
+        if letter not in _PYTEST_SHORT_FLAGS:
+            return None
+    return True
 
 
 def _pytest_command_parts(raw, *, require_runner=True):
@@ -1338,11 +1375,12 @@ def _pytest_command_parts(raw, *, require_runner=True):
             index += 1
             continue
         options.append(token)
-        if "=" in token or index + 1 >= len(args):
+        complete = _pytest_option_complete(token)
+        if complete or index + 1 >= len(args):
             index += 1
             continue
         following = args[index + 1]
-        takes_value = (token in _PYTEST_VALUE_OPTIONS
+        takes_value = (complete is False
                        or (not following.startswith("-") and not _looks_like_pytest_target(following)))
         if takes_value and not following.startswith("-"):
             options.append(following)

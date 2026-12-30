@@ -240,15 +240,37 @@ def admit_shell(command: object, settings: ToolSettings) -> ShellAdmission:
                           settings.shell != "read-only", network)
 
 
+def _start_folder_pattern(root: Path) -> re.Pattern[str]:
+    """Match ``root`` as a whole path, alone or as the start of a longer one.
+
+    A longer path that only contains it (``/mnt<root>``, ``file://<root>``) and a sibling whose name
+    starts with it are other paths. The group is set when a full stop follows: ``..`` would name the
+    parent folder. A short option can hold a path directly, as in ``-I<root>``.
+    """
+    try:
+        names = [entry.name for entry in root.parent.iterdir()]
+    except OSError:
+        names = []
+    siblings = "".join(rf"(?!{re.escape(name[len(root.name):])}(?!\w))" for name in sorted(names)
+                       if name != root.name and name.startswith(root.name))
+    return re.compile(
+        r"(?:(?<![\w/.~@+%#-])(?<!file:)|(?<=[\s\"'=(\[,]-[A-Za-z])|(?<=^-[A-Za-z]))"
+        + re.escape(str(root)) + siblings + r"(?![\w~@+%#-]|\.[\w.-])(?=(\.)?)", re.MULTILINE)
+
+
 def normalize_output(raw: bytes, *, replacements: Mapping[str, str] | None = None,
-                     total_bytes: int | None = None) -> str:
+                     total_bytes: int | None = None, root: object = None) -> str:
     """Bound opaque observations without inventing source-read or test evidence."""
-    return normalize_output_delivery(raw, replacements=replacements, total_bytes=total_bytes)[0]
+    return normalize_output_delivery(raw, replacements=replacements, total_bytes=total_bytes, root=root)[0]
 
 
 def normalize_output_delivery(raw: bytes, *, replacements: Mapping[str, str] | None = None,
-                              total_bytes: int | None = None) -> tuple[str, int]:
-    """Return presentation text and the engine's omitted-byte count separately."""
+                              total_bytes: int | None = None, root: object = None) -> tuple[str, int]:
+    """Return presentation text and the engine's omitted-byte count separately.
+
+    ``root`` is the folder commands start in. It is shown as ``.``, so a path copied from the
+    output works in the next command. A run-folder label in its place does not.
+    """
     total = len(raw) if total_bytes is None else total_bytes
     if b"\0" in raw:
         return f"[binary output, {total} bytes]", total
@@ -258,6 +280,8 @@ def normalize_output_delivery(raw: bytes, *, replacements: Mapping[str, str] | N
         return f"[binary output, {total} bytes]", total
     text = _ANSI.sub("", decoded)
     text = "\n".join(line.split("\r")[-1] for line in text.replace("\r\n", "\n").split("\n"))
+    if root:
+        text = _start_folder_pattern(Path(root)).sub(lambda match: "./" if match[1] else ".", text)
     for source, replacement in sorted((replacements or {}).items(), key=lambda pair: -len(pair[0])):
         if source:
             text = text.replace(source, replacement)

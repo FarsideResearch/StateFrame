@@ -88,7 +88,8 @@ class AgentJobs:
         text = raw.decode("utf-8", "replace")
         text = "\n".join(text.splitlines()[-lines:])
         from kernel_shell_policy import normalize_output
-        shown = normalize_output(text.encode()[-limit:], replacements={str(self.shell.run_dir): "<run>"})
+        shown = normalize_output(text.encode()[-limit:], replacements={str(self.shell.run_dir): "<run>"},
+                                 root=self.shell.start_folder())
         omitted = max(0, job.output.total_bytes - len(shown.encode()))
         lost = job.output.lost_bytes + getattr(job.handle, "lost_bytes", 0)
         if omitted or lost:
@@ -174,7 +175,8 @@ class AgentJobs:
                     if job.output is not None:
                         raw, cursor, lost = job.output.read_since(job.cursor)
                         from kernel_shell_policy import normalize_output
-                        tail = normalize_output(raw[-1024:], replacements={str(self.shell.run_dir): "<run>"})
+                        tail = normalize_output(raw[-1024:], replacements={str(self.shell.run_dir): "<run>"},
+                                                root=self.shell.start_folder())
                         self.pending[ident] = (cursor, len(job.events))
                         if lost:
                             tail = f"[{lost} bytes lost]\n" + tail
