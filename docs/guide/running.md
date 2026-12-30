@@ -690,6 +690,18 @@ need `--shell-network full`, and installs in the run environment last only for t
 run. See [Agent tools and execution safety](tools.md) for each tool, its arguments,
 policy, refusals and resume behavior.
 
+### Foreground shell evidence
+
+A successful foreground shell command can be left out of the refusal history sent to the
+model. StateFrame matches the exact call and complete normalized observation in the
+step ledger to the recorded execution for the current run. It verifies that the
+workspace and the run's Python environment records match before and after the call.
+With `STATEFRAME_SHELL_STATE=on`, a successful call can still carry its working directory
+or exported variables into the next call. The model can read the latest tool reply, and
+the terminal view keeps its original record. If the evidence is missing, clipped or
+inconsistent, or the command triggered a restoration warning, StateFrame uses its
+ordinary refusal history.
+
 ### Foreground shell settings
 
 `--shell standard` enables bounded foreground commands by default. The sandbox

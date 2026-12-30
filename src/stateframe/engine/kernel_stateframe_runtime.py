@@ -19410,7 +19410,8 @@ class StateFrameRuntime:
                     frame["known_violations"] = list(review["known_violations"])
         if self.step_ledger is not None:
             frame.update(self.step_ledger.public(current_binding=self.binding(), working_source_path=path,
-                complete_latest_read=AXES[self.modes["render_selection"]][2]))
+                complete_latest_read=AXES[self.modes["render_selection"]][2],
+                workspace_root=getattr(self.owner, "root", None)))
             if getattr(self, "self_edit_view", False):
                 frame['recent_changes'] = _render_self_edit_changes(
                     frame.get('recent_changes', []), self._self_edit_views,
