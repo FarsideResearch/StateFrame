@@ -20,6 +20,7 @@ A diagram of how these fit together is in [ARCHITECTURE.md](../../ARCHITECTURE.m
 | `outer_checks.py` | Running your checks in a fresh, sandboxed interpreter with a deadline. |
 | `endpoint.py` | Endpoint configuration, API key from an environment variable, server probe. |
 | `resume.py`, `replay_tape.py` | Deciding whether a stopped run can continue; replaying its recorded responses. |
+| `run_capsule.py`, `run_continuation.py` | Reading a stopped run's saved work without its engine; starting the new run that continues it. The engine side is `engine/kernel_run_capsule.py`. |
 | `inspect_run.py` | Reading a run directory's recorded requests and frames. |
 | `request_records.py` | Reading preflight request records from loose files or `requests.pack.xz`, and sealing them. |
 | `storage_gc.py`, `rehydrate.py` | Finish-time retention, `stateframe gc`, and rebuilding a removed run environment. See [Run storage](storage.md). |

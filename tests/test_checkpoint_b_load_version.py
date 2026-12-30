@@ -32,9 +32,6 @@ _PINNED_TREES = {
     "base": ("7ea0b8c5699e6acfec1b9d575180098018156859", None),
     "a": ("9686beb110c08187dd5cd984b96a63423a394d43", "zlib1"),
 }
-_RELEASE_REFUSAL = (
-    "resume replays the run on the same engine, so it needs the release that started it"
-)
 
 
 def _archive_tree(parent: Path, revision: str) -> Path:
@@ -220,7 +217,7 @@ def _interrupted_checkpoint(tmp_path: Path, producer: str):
 
 
 @pytest.mark.parametrize("producer", ("a", "base"), ids=("from-a", "from-0.3.30"))
-def test_old_checkpoint_refuses_by_engine_release_without_restore(
+def test_an_old_release_run_continues_from_its_files_and_never_loads_its_checkpoint(
     tmp_path: Path, producer: str,
 ) -> None:
     (run_dir, home, pending_request, checkpoint, metadata, summary_before, server, url,
@@ -231,7 +228,7 @@ def test_old_checkpoint_refuses_by_engine_release_without_restore(
         checkpoint_meta = (checkpoint / "checkpoint.json").read_bytes()
         run_spec = (run_dir / "spec.json").read_bytes()
 
-        # The public resume guard must refuse before restoring or changing the stopped run.
+        # Another release's checkpoint holds live engine state: only the saved files may cross over.
         resumed = run_monitored(
             [PYTHON, "-m", "stateframe", "resume", str(run_dir), "--endpoint", url,
              "--model", "scripted", "--quiet", "--keep-checkpoints"],
@@ -239,9 +236,11 @@ def test_old_checkpoint_refuses_by_engine_release_without_restore(
             expected_seconds=scaled(240), check=False,
         )
         output = resumed.stdout + resumed.stderr
-        assert resumed.returncode != 0, output
-        assert "stateframe: cannot resume:" in output, output
-        assert _RELEASE_REFUSAL in output, output
+        continued = run_dir.with_name(run_dir.name + "-continued")
+        assert "from its last saved step: 1 changed file restored" in output, output
+        assert 'VALUE = "after"' in (continued / "workspace" / "app.py").read_text(encoding="utf-8")
+        spec = json.loads((continued / "spec.json").read_text(encoding="utf-8"))
+        assert spec["continued_from"]["turns_used"] == 2, spec["continued_from"]
         assert "Traceback" not in output, output
         assert (run_dir / "wire" / "0003.request.json").read_bytes() == pending_request
         assert (checkpoint / "state.pkl").read_bytes() == checkpoint_state

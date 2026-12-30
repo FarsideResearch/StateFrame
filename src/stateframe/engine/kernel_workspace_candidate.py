@@ -208,8 +208,8 @@ def _number(boundary: Path) -> int:
     return int(boundary.stem)
 
 
-def _open_candidate(run: Path, boundary: Path, lease: ObjectLease, namespace: str):
-    if (boundary.parent != run / "worker" / "candidates"
+def _open_candidate(run: Path, boundary: Path, lease: ObjectLease, namespace: str, *, folder: Path | None = None):
+    if (boundary.parent != (folder or run / "worker" / "candidates")
             or not checkpoint._owned_private(boundary.parent)
             or not checkpoint._owned_private(boundary.parent.parent)):
         raise ValueError("invalid workspace candidate directory")
@@ -323,6 +323,22 @@ def export_candidate(run: Path, boundary: Path, *, parent: Path) -> dict[str, by
     store = open_run_store(run)
     with store.lease() as lease:
         candidate, projection = _open_candidate(run, boundary, lease, _namespace(store))
+        return _export(lease, candidate, projection)
+
+
+def export_archived_candidate(run: Path, boundary: Path) -> dict[str, bytes | None]:
+    """Export a capture of this run or of one of its archived attempts; the objects stay at the run root."""
+    from kernel_workspace_refs import open_run_store
+
+    folder = boundary.parent
+    attempt = folder.parent.parent
+    if (folder != attempt / "worker" / "candidates"
+            or attempt != run and (attempt.parent != run / "attempts" or not attempt.name.isdecimal()
+                                   or attempt.is_symlink() or attempt.parent.is_symlink())):
+        raise ValueError("invalid workspace candidate directory")
+    store = open_run_store(run)
+    with store.lease() as lease:
+        candidate, projection = _open_candidate(run, boundary, lease, _namespace(store), folder=folder)
         return _export(lease, candidate, projection)
 
 

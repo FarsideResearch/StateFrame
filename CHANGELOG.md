@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.65 (2026-12-30)
+
+- **Resume a run after an upgrade.** `stateframe resume` now continues a run that another StateFrame release started, including releases before this one. It restores the files from the last saved step into a new run beside the old one and goes on from there. Nothing is replayed and the stopped run is not changed. Resuming the original directory again follows its newest continuation. Runs with hooks, mutations, subframes, per-step models, custom tools, MCP servers, skills, powerups, a container boundary, host authorization or a widened edit scope still need the release that started them; the message names the reason.
+- **Changed: a larger step limit now continues the run.** When a run stopped at its step limit after changing files, `stateframe resume` with a larger `--max-turns` continues from those files in a new run at `<run-dir>-continued`, also on the same release. The stopped run is not changed, and the turns it already used count toward the new limit. Before, resume refused and asked you to copy the files yourself.
+- **Failing generated checks stay visible after a resume.** When a run is continued in a new run and a check that StateFrame wrote itself was failing, the model is told what failed, and the new summary lists the check until there is a newer result. This also holds over several continuations.
+- Fixed: a request with applied edits and a failing check, but no model turn yet, stopped with `SOURCE_SNAPSHOT_UNSTABLE`.
+
 ## 0.12.64 (2026-12-30)
 
 - **Paths in command output work in the next command.** Shell output showed the project folder as `<run>/worker/...`, a path that does not exist inside the sandbox. Models copied it into `cd` and the command failed. The project folder is now shown as `.`, in foreground commands and background jobs. Paths stay as they are when `STATEFRAME_SHELL_STATE` is on, because a command can then start in another folder.

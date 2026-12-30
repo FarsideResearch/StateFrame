@@ -417,7 +417,7 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False,
         return parser
 
     resume_cmd = commands.add_parser(
-        "resume", help="continue an interrupted run where it stopped (same engine, same settings)")
+        "resume", help="continue an interrupted run where it stopped")
     resume_cmd.add_argument("run_dir", type=Path)
     resume_cmd.add_argument("--endpoint", help="model server base URL, if it moved (default: the run's)")
     resume_cmd.add_argument("--model", default=None,
@@ -666,9 +666,10 @@ def _apply_host_defaults(args: argparse.Namespace, scope: ExitStack) -> set[str]
 def _allow_profile_remote_for_resume(args: argparse.Namespace, scope: ExitStack) -> None:
     """A resumed hosted run keeps its profile's remote-endpoint allowance."""
     from .config.resolver import carrier_scope
+    from .run_capsule import newest_continuation
 
     try:
-        spec = json.loads((Path(args.run_dir) / "spec.json").read_text(encoding="utf-8"))
+        spec = json.loads((newest_continuation(args.run_dir.resolve()) / "spec.json").read_text(encoding="utf-8"))
         host = profiles.host_defaults(str(spec.get("profile") or profiles.DEFAULT))
         recorded = str(spec["chat_url"]).removesuffix(CHAT_SUFFIX)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -1034,6 +1035,10 @@ def _print_summary(summary: dict) -> None:
         else:
             counts = f"replayed {resumed.get('replayed')}/{total} recorded"
         rows.append(("resume", f"attempt {resumed.get('attempt')}: {counts} exchanges ({how})"))
+    continued = summary.get("continued_from")
+    if isinstance(continued, dict):
+        rows.append(("continued from", f"{continued.get('run')} ({continued.get('files')} changed files restored, "
+                                       f"{continued.get('turns_used')} model turns already used)"))
     if "applied_in_place" in summary:
         label = "applied to repo (incomplete)" if summary.get("applied_incomplete") else "applied to repo"
         rows.append((label, ", ".join(summary["applied_in_place"]) or

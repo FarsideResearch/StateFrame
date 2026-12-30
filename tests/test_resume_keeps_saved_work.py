@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -32,18 +33,20 @@ SECOND = _step("str_replace", path="pkg/core.py", old_str="def mul(a, b):\n    r
 READ = _step("read", path="pkg/core.py")
 
 
-def stop_after_one_edit(tmp_path: Path, in_place: bool, ending: str = "") -> enginecheck.Trace:
+def stop_after_one_edit(tmp_path: Path, in_place: bool, ending: str = "", *, files: dict[str, bytes] | None = None,
+                        flags: tuple[str, ...] = ()) -> enginecheck.Trace:
     scenario = enginecheck.Scenario(
-        files=FILES, task="Fix add and mul in pkg/core.py so the tests pass.", steps=[FIRST, READ], max_turns=2,
+        files={**FILES, **(files or {})}, task="Fix add and mul in pkg/core.py so the tests pass.", steps=[FIRST, READ], max_turns=2,
         # A short no-progress window, long enough that the first attempt ends at its step limit.
         switches={"STATEFRAME_PLATEAU_STOP_WINDOW": "4"} if ending == "stalled" else {},
-        cli_args=("--in-place",) if in_place else ())
+        cli_args=(*(("--in-place",) if in_place else ()), *flags))
     trace = enginecheck.run(scenario, tmp_path)
     assert_first_edit_kept(trace, in_place=False)
     return trace
 
 
-def resume(trace: enginecheck.Trace, steps: list[dict], max_turns: int, *, fail: bool = False) -> str:
+def resume(trace: enginecheck.Trace, steps: list[dict], max_turns: int, *, fail: bool = False,
+           flags: tuple[str, ...] = (), program: tuple[str, ...] = ("-m", "stateframe")) -> str:
     script = Script({"model": "scripted", "steps": steps, "tokenize": {"mode": "ok"}})
     handler = make_handler(script)
     if fail:
@@ -58,9 +61,9 @@ def resume(trace: enginecheck.Trace, steps: list[dict], max_turns: int, *, fail:
     thread.start()
     try:
         done = subprocess.run(
-            [sys.executable, "-m", "stateframe", "resume", str(trace.run_dir), "--quiet",
+            [sys.executable, *program, "resume", str(trace.run_dir), "--quiet",
              "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
-             "--max-turns", str(max_turns)],
+             "--max-turns", str(max_turns), *flags],
             env=enginecheck._engine_environment(trace.switches), capture_output=True, text=True,
             check=False, timeout=600)
     finally:
@@ -82,23 +85,26 @@ def assert_first_edit_kept(trace: enginecheck.Trace, *, in_place: bool, output: 
         assert (trace.repo / "pkg/core.py").read_bytes() == tree, state
 
 
-def _listing(run: Path) -> list[str]:
-    return sorted(path.name for path in run.iterdir())
+def _contents(run: Path) -> dict[str, tuple[int, bytes | str | None]]:
+    """Every entry of a run with its mode and content, apart from the lock a resume takes."""
+    return {path.relative_to(run).as_posix(): (
+        path.lstat().st_mode, os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
+        for path in sorted(run.rglob("*")) if path.name != ".run.lock"}
 
 
 @pytest.mark.parametrize("in_place", [False, True], ids=["copy", "in_place"])
-def test_raised_step_limit_refuses_while_the_stopped_attempt_has_changes(tmp_path, in_place):
+def test_raised_step_limit_continues_from_the_saved_work(tmp_path, in_place):
     trace = stop_after_one_edit(tmp_path, in_place)
-    before, summary = _listing(trace.run_dir), (trace.run_dir / "summary.json").read_bytes()
-    repo = (trace.repo / "pkg/core.py").read_bytes()
-    for _ in range(2):  # a second try is refused the same way
-        output = resume(trace, [SECOND, _step("run_tests"), _step("done", summary="Both fixed.")], 8)
-        assert "cannot resume with a larger step limit" in output and "pkg/core.py" in output, output[-3000:]
-        assert str(trace.run_dir / "workspace") in output, output[-3000:]
-        assert _listing(trace.run_dir) == before
-        assert (trace.run_dir / "summary.json").read_bytes() == summary
-        assert (trace.repo / "pkg/core.py").read_bytes() == repo
-        assert_first_edit_kept(trace, in_place=False, output=output)
+    before = _contents(trace.run_dir)
+    output = resume(trace, [SECOND, _step("run_tests"), _step("done", summary="Both fixed.")], 8)
+    continued = trace.run_dir.with_name(f"{trace.run_dir.name}-continued")
+    summary = json.loads((continued / "summary.json").read_text())
+    tree = (continued / "workspace/pkg/core.py").read_bytes()
+    assert b"return a + b\n\n\ndef mul" in tree and b"return a * b" in tree, output[-3000:]
+    assert summary["engine_result"] == "SUBMITTED" and summary["files_changed"] == ["pkg/core.py"], output[-3000:]
+    assert json.loads((continued / "spec.json").read_text())["max_turns"] == 6  # 8 in all, 2 already used
+    assert _contents(trace.run_dir) == before, "the stopped run changed"
+    assert (trace.repo / "pkg/core.py").read_bytes() == (tree if in_place else STARTER)
 
 
 def test_raised_step_limit_still_restarts_when_nothing_was_changed(tmp_path):
@@ -115,6 +121,7 @@ def test_raised_step_limit_still_restarts_when_nothing_was_changed(tmp_path):
 def test_a_resume_that_cannot_restore_the_work_refuses_and_moves_nothing(tmp_path):
     trace = stop_after_one_edit(tmp_path, False)
     (trace.run_dir / "workspace").rename(trace.run_dir / "elsewhere")
+    (trace.run_dir / "worker/candidates").rename(trace.run_dir / "worker/moved")
     before = sorted(path.name for path in trace.run_dir.iterdir())
     output = resume(trace, [], 8)
     assert "saved work" in output and "cannot resume" in output, output[-3000:]
@@ -122,18 +129,53 @@ def test_a_resume_that_cannot_restore_the_work_refuses_and_moves_nothing(tmp_pat
     assert (trace.run_dir / "elsewhere/pkg/core.py").read_bytes() != STARTER
 
 
-def test_a_run_saved_by_another_release_is_refused_with_its_work_untouched(tmp_path):
+def test_a_run_saved_by_another_release_continues_on_this_one(tmp_path):
     trace = stop_after_one_edit(tmp_path, False)
     spec_path = trace.run_dir / "spec.json"
     spec = json.loads(spec_path.read_text())
     spec["engine_source"]["shipped_hash"] = "0" * 64
     spec_path.write_text(json.dumps(spec))
-    before = sorted(path.name for path in trace.run_dir.iterdir())
-    saved = (trace.run_dir / "workspace/pkg/core.py").read_bytes()
+    before = _contents(trace.run_dir)
+    output = resume(trace, [SECOND, _step("run_tests"), _step("done", summary="Both fixed.")], 8)
+    tree = (trace.run_dir.with_name(f"{trace.run_dir.name}-continued") / "workspace/pkg/core.py").read_bytes()
+    assert b"return a + b\n\n\ndef mul" in tree and b"return a * b" in tree, output[-3000:]
+    assert _contents(trace.run_dir) == before, "the stopped run changed"
+
+
+@pytest.mark.parametrize("other_release", [False, True], ids=["larger_limit", "other_release"])
+@pytest.mark.parametrize("changed", ["instructions", "powerup"])
+def test_changed_inputs_refuse_before_the_work_is_continued(tmp_path, monkeypatch, changed, other_release):
+    # A home of its own: the pinned powerup lives there, and this test damages it.
+    monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
+    if changed == "instructions":
+        trace = stop_after_one_edit(tmp_path, False, files={"AGENTS.md": b"Keep the functions short.\n"},
+                                    flags=("--instructions", "auto"))
+        (trace.repo / "AGENTS.md").write_text("Other rules.\n")
+        expected = "project instructions changed since the run started"
+    else:
+        unit = tmp_path / "units/sample"
+        unit.mkdir(parents=True)
+        (unit / "powerup.toml").write_text('schema = "stateframe-powerup/1"\nname = "sample"\nversion = "1.0"\n'
+                                           'summary = "Useful sample."\ndefault = "off"\n[activate]\nskill = true\n')
+        (unit / "SKILL.md").write_text("---\nname: sample\ndescription: Useful sample.\n---\nRead this.\n")
+        trace = stop_after_one_edit(tmp_path, False, flags=("--powerup", str(unit)))
+        pinned, = json.loads((trace.run_dir / "spec.json").read_text())["powerups"]["active"]
+        skill = next(Path(pinned["materialized_dir"]).rglob("SKILL.md"))
+        skill.chmod(0o600)
+        skill.write_text("changed\n")
+        # Another release cannot judge the pinned files, so there the kind of run is what refuses.
+        expected = "[SKILLS]" if other_release else "POWERUP_CHANGED"
+    if other_release:
+        spec_path = trace.run_dir / "spec.json"
+        spec = json.loads(spec_path.read_text())
+        spec["engine_source"]["shipped_hash"] = "0" * 64
+        spec_path.write_text(json.dumps(spec))
+    before = _contents(trace.run_dir)
     output = resume(trace, [], 8)
-    assert "this run was made by engine release" in output, output[-3000:]
-    assert sorted(path.name for path in trace.run_dir.iterdir()) == before
-    assert (trace.run_dir / "workspace/pkg/core.py").read_bytes() == saved
+    assert "cannot resume" in output and expected in output, output[-3000:]
+    assert _contents(trace.run_dir) == before, "the stopped run changed"
+    assert not list(trace.run_dir.parent.glob("*-continued*"))
+    assert (trace.repo / "pkg/core.py").read_bytes() == STARTER
 
 
 def interrupted_after_one_edit(tmp_path: Path) -> SimpleNamespace:
@@ -202,6 +244,11 @@ def test_the_printed_way_forward_carries_the_saved_work_into_a_new_run(tmp_path)
     workspace, repo = trace.run_dir / "workspace", trace.repo
     assert (workspace / "notes.txt").read_bytes() == b"one\r\n2\r\n" and not (workspace / "old.py").exists()
     (repo / "pkg/core.py").chmod(0o755)  # the user's own mode must survive following the instruction
+    # A run whose engine state a capsule cannot carry still gets the instruction instead of a continuation.
+    spec_path = trace.run_dir / "spec.json"
+    spec = json.loads(spec_path.read_text())
+    spec["environment"]["STATEFRAME_EDIT_SCOPE_WIDEN"] = "on"
+    spec_path.write_text(json.dumps(spec))
     output = " ".join(resume(trace, [], 12).split())
     assert "cannot resume with a larger step limit" in output, output[-3000:]
     # Do exactly what the message says.
@@ -232,3 +279,37 @@ def test_the_printed_way_forward_carries_the_saved_work_into_a_new_run(tmp_path)
     assert b"return a + b\n\n\ndef mul" in final and b"return a * b" in final
     assert (follow.run_dir / "workspace/notes.txt").read_bytes() == b"one\r\n2\r\n"
     assert not (follow.run_dir / "workspace/old.py").exists()
+
+
+def test_a_resume_that_completes_an_older_record_does_not_refuse_itself(tmp_path):
+    trace = interrupted_after_one_edit(tmp_path)
+    path = trace.run_dir / "spec.json"
+    spec = json.loads(path.read_text())
+    del spec["environment"]["STATEFRAME_RUNNER_HOME_IDENTITY"]  # resume adds it before it takes the lock
+    path.write_text(json.dumps(spec))
+    output = resume(trace, FINISH, 6)
+    assert "another resume" not in output, output[-3000:]
+    assert_first_edit_kept(trace, in_place=False, output=output)
+
+
+OTHER_RESUME_WINS = """
+import json, sys
+from stateframe import resume
+take = resume.hold_run_lock
+def after_another_resume(run):
+    path = run / "spec.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "resume": {"attempt": 9}}))
+    return take(run)
+resume.hold_run_lock = after_another_resume
+from stateframe.cli import main
+sys.exit(main())
+"""
+
+
+def test_an_in_place_resume_that_lost_the_race_for_the_lock_refuses(tmp_path):
+    trace = interrupted_after_one_edit(tmp_path)
+    before = _contents(trace.run_dir)
+    output = resume(trace, FINISH, 6, program=("-c", OTHER_RESUME_WINS))
+    assert "another resume of this run started meanwhile" in output, output[-3000:]
+    after = _contents(trace.run_dir)
+    assert {name for name in before if after.get(name) != before[name]} == {"spec.json"} and set(after) == set(before)

@@ -1,9 +1,9 @@
 """The work a stopped attempt left behind, and where a resume keeps it.
 
 A resume rebuilds its working copy from the start snapshot and repeats the recorded
-actions on it. A raised step limit repeats nothing, so it is refused while the stopped
-attempt has changes; that is the only refusal here. Every other resume goes on whatever
-state the stopped copy is in. The copy is never delivered or applied: only what the
+actions on it. A raised step limit repeats nothing: ``run_capsule`` continues the changed
+files in a new run, and only a run type that it cannot carry is refused here while the
+stopped attempt has changes. Every other resume goes on whatever state the stopped copy is in. The copy is never delivered or applied: only what the
 engine rebuilt is. ``saved-work.json`` names it so that the user can be told where it is.
 """
 from __future__ import annotations

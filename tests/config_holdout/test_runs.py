@@ -14,7 +14,7 @@ import pytest
 from _journal import measurement_events
 from fixtures.process_signals import signal_run_owned
 
-from .conftest import ROOT, TASK, one_error, successful, write_config
+from .conftest import ROOT, SLOT_TOKENS, TASK, one_error, successful, write_config
 from .test_reference import guide_rows
 
 PRE_CONFIG = (
@@ -318,7 +318,7 @@ def test_frame_selection_ceiling_reaches_the_runner_and_engine(consumer, model, 
     args = consumer.run_args(run_dir, model.url, "--shell", "off", "--config", config)
     result = consumer.cli(*(arg for arg in args if arg not in {"--quiet", "--json"}), env=env)
 
-    assert f"prompt budget: {expected:,} tokens; 65,536-token server slot" in successful(result)
+    assert f"prompt budget: {expected:,} tokens; {SLOT_TOKENS:,}-token server slot" in successful(result)
     assert model.requests
     spec = read_record(run_dir)
     assert spec["environment"][carrier] == str(expected)
@@ -459,10 +459,10 @@ def test_pre_config_run_using_legacy_name_preserves_replay_authority(
     assert read_record(run_dir)["tool_settings"]["run_env"] is True
     initial_wire = tuple(model.requests)
     if release == "historical":
-        rejected = consumer.cli("resume", run_dir, "--json")
-        assert rejected.returncode == 2
-        assert "needs the release that started it" in json.loads(rejected.stdout)["error"]
-        assert tuple(model.requests) == initial_wire
+        # This release continues beside the run; the run itself still resumes on the release that started it.
+        continued = json.loads(successful(consumer.cli("resume", run_dir, "--json", "--quiet")))
+        assert Path(continued["continued_from"]["run"]) == run_dir
+        assert not (run_dir / "attempts").exists()
         resume_stopped_run(consumer, model, run_dir, pending, source=source)
     else:
         resume_stopped_run(consumer, model, run_dir, pending)

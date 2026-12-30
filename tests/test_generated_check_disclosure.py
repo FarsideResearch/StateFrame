@@ -6,6 +6,7 @@ import lzma
 from pathlib import Path
 
 import pytest
+from _journal import journal_bytes, write_journal_bytes
 
 from stateframe import cli, generated_checks
 
@@ -143,7 +144,7 @@ def test_dropped_checks_are_listed(tmp_path):
 def test_resumed_run_reads_archived_attempts_first_and_sealed_journals(tmp_path):
     old = journal(tmp_path, [authored("O1"), authored("O2"), executed("O1", "product_red"),
                              executed("O2", "product_red")], attempt="attempts/1")
-    old.with_name("events.jsonl.xz").write_bytes(lzma.compress(old.read_bytes()))
+    old.with_name("events.jsonl.xz").write_bytes(lzma.compress(journal_bytes(old)))
     old.unlink()
     journal(tmp_path, [executed("O1", "pass")])
     assert states(collect(tmp_path)) == {"O2": "failing"}
@@ -154,7 +155,7 @@ def test_unreadable_evidence_is_unknown_never_none(tmp_path, damage):
     if damage != "missing":
         path = journal(tmp_path, [authored("O1"), executed("O1", "pass")])
     if damage == "torn":
-        path.write_text(path.read_text() + '{"kind": "witness_exe', encoding="utf-8")
+        write_journal_bytes(path, b'{"kind": "witness_exe', append=True)
     if damage == "not_xz":
         path.with_name("events.jsonl.xz").write_bytes(b"not xz")
         path.unlink()
@@ -222,3 +223,199 @@ def test_terminal_section_only_when_something_is_listed(tmp_path, capsys):
 def test_terminal_says_unknown(tmp_path, capsys):
     text = printed(capsys, summary(tmp_path, generated_checks={"status": "unknown", "reason": "journal missing"}))
     assert "generated checks: unknown (journal missing)" in text
+
+
+def carried(tmp_path: Path, rows: list[dict], earlier: dict | None = None, environment=None) -> dict:
+    """What a run with these records leaves for the run that continues it."""
+    journal(tmp_path / "before", rows)
+    return generated_checks.failures(tmp_path / "before", environment or ENVIRONMENT, earlier)
+
+
+def continued(tmp_path: Path, earlier: dict, rows: list[dict], product: str | None = FINAL) -> dict | None:
+    journal(tmp_path / "after", rows)
+    return generated_checks.collect(tmp_path / "after", product, ENVIRONMENT, provider_sends=3, earlier=earlier)
+
+
+def listed(report: dict | None) -> list[tuple]:
+    return [(row["check_id"], row["state"], row.get("earlier_run", False), row.get("failed_earlier", False))
+            for row in (report or {}).get("checks") or ()]
+
+
+FAILED = [authored("O1"), executed("O1", "product_red", observation="assert 1 == 2")]
+AGAIN = [authored("O7", "Requirement of O1."), executed("O7", "product_red", observation="assert 3 == 4")]
+STAYS_FAILING, STAYS_OPEN = [("O1", "failing", True, False)], [("O1", "not run", True, True)]
+OWN_OPEN = [("O1", "not run", False, True)]
+
+
+def test_only_failures_are_carried_and_a_repaired_one_is_not_told_as_failing(tmp_path):
+    found = carried(tmp_path, [
+        *FAILED, authored("O2"), executed("O2", "pass"), authored("O3"), authored("O4"),
+        executed("O4", "setup_error"), authored("O5"), executed("O5", "product_red", OLDER), executed("O5", "pass"),
+        authored("O6"), executed("O6", "product_red"),
+        {"kind": "host_check_retired", "id": "O6", "check_sha256": "O6" * 8}])
+    assert [(row["check_id"], row["still_failing"], row["products"]) for row in found["checks"]] == [
+        ("O1", True, [FINAL]), ("O5", False, [OLDER])]
+    assert found["checks"][0]["failure"] == "assert 1 == 2"
+    assert found["checks"][0]["requirement"] == "Requirement of O1."
+    assert [row["check_id"] for row in generated_checks.still_failing(found)] == ["O1"]
+    assert carried(tmp_path / "clean", [authored("O1"), executed("O1", "pass")]) == {}
+
+
+@pytest.mark.parametrize("rows, product, expected", [
+    ([], FINAL, STAYS_FAILING),
+    ([], OLDER, STAYS_OPEN),
+    ([], None, []),
+    ([authored("O1"), executed("O1", "pass")], FINAL, []),
+    ([authored("O1"), executed("O1", "pass", OLDER)], OLDER, []),
+    ([authored("O1"), executed("O1", "pass", OLDER)], OLDEST, [("O1", "not run", False, False)]),
+    ([authored("O1"), executed("O1", "pass", OLDER)], FINAL, [("O1", "failing", True, False),
+                                                           ("O1", "not run", False, False)]),
+    ([authored("O1")], OLDER, OWN_OPEN),
+    ([authored("O1"), executed("O1", "setup_error", OLDER)], OLDER, [("O1", "could not run", False, True)]),
+    ([authored("O1"), executed("O1", "pass", OLDER, node="other")], OLDER, STAYS_OPEN),
+    ([authored("O7", "Requirement of O1."), executed("O7", "pass", OLDER)], OLDER, []),
+    ([authored("O7", "Requirement of O1."), executed("O7", "pass", OLDER)], OLDEST, [("O7", "not run", False, False)]),
+    ([authored("O7", "Requirement of O1."), executed("O7", "pass")], FINAL, STAYS_FAILING),
+    ([authored("O7", "Requirement of O1."), executed("O7", "setup_error", OLDER)], OLDER,
+     [("O1", "not run", True, True), ("O7", "could not run", False, False)]),
+    ([authored("O7", "Requirement of O1."), executed("O7", "pass", OLDER, node="a"),
+      executed("O7", "setup_error", OLDER, node="b")], OLDER,
+     [("O1", "not run", True, True), ("O7", "could not run", False, False)]),
+    ([authored("O1", "Something else.") | {"sha256": "other"}, executed("O1", "pass")], FINAL, STAYS_FAILING)],
+    ids=["same_files", "other_files", "unknown_files", "same_check_passes", "same_check_passes_later",
+         "same_check_passed_before_one_more_edit", "same_check_passed_elsewhere_and_the_files_are_back",
+         "same_check_not_run", "same_check_could_not_run", "only_another_test_of_it_ran",
+         "rewritten_check_passes_later", "rewritten_check_passed_before_one_more_edit",
+         "rewritten_check_passes_on_the_same_files", "rewritten_check_could_not_run", "rewritten_check_ran_in_part",
+         "another_check_with_the_same_id"])
+def test_a_carried_failure_stays_until_there_is_a_newer_answer(tmp_path, rows, product, expected):
+    report = continued(tmp_path, carried(tmp_path, FAILED), rows, product)
+    if product is None:
+        assert report["checks"][0]["failed_earlier"] is True
+        return
+    assert sorted(listed(report)) == sorted(expected)
+    assert all(row["failure"] == "" for row in report["checks"] if row["state"] == "not run") if report else not expected
+
+
+def test_a_check_that_passed_and_was_edited_after_is_not_said_to_have_never_run_since(tmp_path, capsys):
+    earlier = carried(tmp_path, FAILED)
+    report = continued(tmp_path, earlier, [authored("O1"), executed("O1", "pass", OLDER)], OLDEST)
+    assert SINCE not in printed(capsys, summary(tmp_path, generated_checks=report))
+
+
+def test_a_check_that_fails_again_is_listed_once_in_every_later_run(tmp_path):
+    first = carried(tmp_path / "1", FAILED)
+    assert listed(continued(tmp_path / "1", first, AGAIN)) == [("O7", "failing", False, False)]
+    for same_or_rewritten, name in ((FAILED, "O1"), (AGAIN, "O7")):
+        root = tmp_path / name
+        second = carried(root / "2", same_or_rewritten, first)
+        third = carried(root / "3", same_or_rewritten, second)
+        for earlier in (second, third):
+            assert listed(continued(root / str(id(earlier)), earlier, [])) == [(name, "failing", True, False)]
+
+
+def test_a_failure_passes_through_several_runs(tmp_path):
+    first = carried(tmp_path / "1", FAILED)
+    second = carried(tmp_path / "2", [authored("O2"), executed("O2", "pass")], first)
+    assert second == first
+    third = carried(tmp_path / "3", [authored("O9", "Requirement of O1."), executed("O9", "pass", OLDER)], second)
+    assert generated_checks.still_failing(third) == []
+    assert listed(continued(tmp_path / "4", third, [], OLDER)) == []
+    # The run can still end on the very files that the check failed on.
+    assert listed(continued(tmp_path / "5", third, [])) == STAYS_FAILING
+
+
+@pytest.mark.parametrize("length", [250, 450])
+def test_another_requirement_with_the_same_start_does_not_settle_a_failure(tmp_path, length):
+    start = "x" * length
+    # The journal itself keeps only 400 characters, so two longer texts can look the same there.
+    first, other = ((start + end)[:400] for end in (" must be a", " must be b"))
+    earlier = carried(tmp_path, [authored("O1", first), executed("O1", "product_red")])
+    report = continued(tmp_path, earlier, [authored("O7", other), executed("O7", "pass", OLDER)], OLDER)
+    assert listed(report) == STAYS_OPEN
+
+
+def test_with_two_checks_for_one_text_all_must_pass_before_the_failure_goes(tmp_path):
+    earlier = carried(tmp_path, [authored("O1", "R"), executed("O1", "product_red"),
+                                 authored("O2", "R"), executed("O2", "pass")])
+    sibling = [authored("O2", "R"), executed("O2", "pass", OLDER)]
+    assert listed(continued(tmp_path / "1", earlier, sibling, OLDER)) == STAYS_OPEN
+    unfinished = [*sibling, authored("O8", "R")]
+    assert ("O1", "not run", True, True) in listed(continued(tmp_path / "2", earlier, unfinished, OLDER))
+    assert listed(continued(tmp_path / "3", earlier, [*unfinished, executed("O8", "pass", OLDER)], OLDER)) == []
+
+
+@pytest.mark.parametrize("end", ['{"kind": "witness_exec', '{"kind": "witness_exec\n', '{"kind": "wit\u00e9ness'],
+                         ids=["half_written", "damaged", "cut_inside_a_character"])
+def test_damage_in_an_archived_attempt_does_not_hide_a_newer_failure(tmp_path, end, capsys):
+    archived = journal(tmp_path / "before", [authored("O9")], attempt="attempts/1")
+    write_journal_bytes(archived, end.encode()[:-5] if "\u00e9" in end else end.encode(), append=True)
+    found = carried(tmp_path, FAILED)
+    assert [row["check_id"] for row in found["checks"]] == ["O1"]
+    assert found.get("incomplete", False) is end.endswith("\n")
+    report = continued(tmp_path, found, [])
+    assert report.get("earlier_run_incomplete", False) is end.endswith("\n")
+    text = printed(capsys, summary(tmp_path, generated_checks=report))
+    assert ("some records of the run before could not be read" in text) is end.endswith("\n")
+
+
+def test_unreadable_records_alone_are_said_and_carried_on(tmp_path, capsys):
+    before = tmp_path / "before"
+    journal(before, []).with_name("events.jsonl.xz").write_bytes(b"not xz")
+    (before / "worker/measurement-runs/m/events.jsonl").unlink()
+    found = generated_checks.failures(before, ENVIRONMENT)
+    assert found == {"incomplete": True} == carried(tmp_path / "next", [], found)
+    assert generated_checks.failures(before, {}) == {}  # that run generated no checks
+    report = continued(tmp_path, found, [])
+    assert "some records of the run before could not be read" in printed(
+        capsys, summary(tmp_path, generated_checks=report))
+
+
+def test_a_carried_failure_is_shown_when_the_own_journal_is_unreadable(tmp_path, capsys):
+    earlier = carried(tmp_path, FAILED)
+    report = generated_checks.collect(tmp_path / "none", FINAL, ENVIRONMENT, provider_sends=3, earlier=earlier)
+    text = printed(capsys, summary(tmp_path, generated_checks=report))
+    assert "generated checks: unknown (run journal missing)" in text and "O1 of the run before  [failing]" in text
+
+
+@pytest.mark.parametrize("damaged", [
+    "x", [None], {"checks": "x"}, {"checks": [None]}, {"checks": [{}]}, {"checks": [{"still_failing": True}]},
+    {"not_carried": "3"}, {"not_carried": -1}, "without:requirement", "without:tests", "without:products"])
+def test_a_damaged_record_never_stops_a_resume_and_is_said(tmp_path, damaged):
+    if str(damaged).startswith("without:"):
+        good, = carried(tmp_path / "good", FAILED)["checks"]
+        damaged = {"checks": [{key: value for key, value in good.items() if key != damaged.partition(":")[2]}]}
+    journal(tmp_path, [authored("O1"), executed("O1", "pass")])
+    assert generated_checks.failures(tmp_path, ENVIRONMENT, damaged) == {"incomplete": True}
+    report = generated_checks.collect(tmp_path, FINAL, ENVIRONMENT, provider_sends=3, earlier=damaged)
+    assert report == {**collect(tmp_path), "earlier_run_incomplete": True}
+
+
+def test_the_counts_and_the_most_important_rows_are_right_with_more_checks_than_fit(tmp_path):
+    earlier = carried(tmp_path, [row for ident in ("E1", "E2", "E3") for row in (
+        authored(ident), executed(ident, "product_red", FINAL if ident == "E1" else OLDER, "assert 1 == 2"))])
+    own = [authored(f"O{index}") for index in range(1, 26)]
+    own += [executed("O24", "product_red"), executed("O25", "setup_error")]
+    assert collect_counts(continued(tmp_path / "plain", {}, own)) == (25, 5, 20)
+    report = continued(tmp_path, earlier, own)
+    assert collect_counts(report) == (28, 8, 20)
+    assert [(row["check_id"], row["state"]) for row in report["checks"][:6]] == [
+        ("O24", "failing"), ("E1", "failing"), ("O25", "could not run"), ("E2", "not run"), ("E3", "not run"),
+        ("O1", "not run")]
+
+
+def collect_counts(report: dict) -> tuple[int, int, int]:
+    return report["total"], report["omitted"], len(report["checks"])
+
+
+def test_carried_failures_are_bounded_and_the_rest_is_counted(tmp_path, capsys):
+    rows = [row for index in range(60) for row in (authored(f"O{index}", f"{index} " + "R" * 300),
+                                                   executed(f"O{index}", "product_red", observation="x" * 900))]
+    found = carried(tmp_path, rows)
+    assert len(found["checks"]) == generated_checks.MAX_CARRIED and found["not_carried"] == 20
+    assert all(len(row[key]) <= 200 for row in found["checks"] for key in ("requirement", "failure"))
+    again = carried(tmp_path / "next", [], found)
+    assert again == found
+    report = continued(tmp_path, again, [])
+    assert collect_counts(report) == (40, 20, 20) and report["earlier_failures_not_listed"] == 20
+    assert "and 20 more failed in the run before" in printed(capsys, summary(tmp_path, generated_checks=report))
