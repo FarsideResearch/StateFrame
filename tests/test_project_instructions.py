@@ -232,6 +232,27 @@ def test_resume_refuses_changed_or_missing_instructions(tmp_path, monkeypatch, c
         runner.resume_run(run_dir, quiet=True)
 
 
+@pytest.mark.parametrize("other_release", [False, True], ids=["larger_limit", "other_release"])
+def test_resume_checks_instructions_before_it_looks_for_saved_work(tmp_path, monkeypatch, other_release):
+    from stateframe import run_capsule
+
+    repo = _repo(tmp_path)
+    (repo / "AGENTS.md").write_text("rules\n")
+    run_dir, _work, spec = _prepare(tmp_path, repo, instructions="auto")
+    (repo / "AGENTS.md").write_text("different rules\n")
+
+    def too_early(*_args, **_kwargs):
+        pytest.fail("the saved work was read before the instructions were checked")
+
+    monkeypatch.setattr(run_capsule, "other_release", lambda _spec: other_release)
+    monkeypatch.setattr(run_capsule, "read_spec", lambda _run: spec)
+    monkeypatch.setattr(run_capsule, "saved_step", too_early)
+    monkeypatch.setattr(run_capsule, "derive", too_early)
+    monkeypatch.setattr(runner.resume_module, "assess", lambda *args, **kwargs: {"spec": spec, "max_turns": 99})
+    with pytest.raises(runner.resume_module.ResumeRefused, match="project instructions changed"):
+        runner.resume_run(run_dir, quiet=True, max_turns=99)
+
+
 def test_cli_flags(tmp_path):
     from stateframe import cli
     parser = cli.build_parser()

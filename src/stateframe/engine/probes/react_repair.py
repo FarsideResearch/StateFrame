@@ -13717,6 +13717,16 @@ def work(d, *, resume=None):
                 _bind_partial_done_coverage(measurement, root, src_repo, fileset, d,
                                             fresh_worker=not _checkpoint_restored and resume is None
                                             and fixture_initial_src is None)
+        if not _checkpoint_restored and "kernel_run_capsule" in sys.modules:
+            # Every baseline above is pinned to the starting files; the earlier run's work lands on top.
+            _restored_target, _restored_paths = sys.modules["kernel_run_capsule"].restore(
+                root, measurement, bolt, created_this_run, _delivery)
+            if _restored_target is not None:
+                target = _restored_target
+            if _restored_paths:
+                edits += 1
+                edits_since_test += 1
+                first_edit_step = 0 if first_edit_step is None else first_edit_step
         from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
 
         if not _checkpoint_restored and source_first_enabled() and hero_source_evidence_enabled():

@@ -639,6 +639,17 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                and messages[suffix_end - 1] != suffix[-1]):
             suffix_end -= 1
     suffix_start = suffix_end - len(suffix)
+    if suffix and not exchange and boundary == len(messages) and (
+            suffix_start < 0 or messages[suffix_start:suffix_end] != suffix):
+        # Without an exchange a cue can also follow the volatile tail: a continued run starts with
+        # applied edits and a failing check before the model's first turn.
+        tail = boundary
+        while tail > 0 and is_cue_message(messages[tail - 1]):
+            tail -= 1
+        if (0 < tail < boundary
+                and str(messages[tail - 1].get("content", "")).startswith("[WIRE VOLATILE TAIL]")):
+            suffix_end = tail - 1
+            suffix_start = suffix_end - len(suffix)
     if suffix and (suffix_start < 0 or messages[suffix_start:suffix_end] != suffix):
         raise SnapshotConstructionError("SOURCE_SNAPSHOT_UNSTABLE")
     fixed = []

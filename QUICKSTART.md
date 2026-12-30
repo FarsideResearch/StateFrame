@@ -33,7 +33,7 @@ After a rejected edit, a successful foreground shell command such as `cat shop/p
 
 Each run prints its run directory. Pass that path to `stateframe inspect` to review the final check status. For example, `UNVERIFIED` means the run did not establish that its saved work passed. Review `final.diff` and run the outstanding checks before applying it. When a check covers several test files, one failing file makes the result the model sees `FAIL`.
 
-Stop a run with Ctrl-C, also while the model is answering, and continue it with `stateframe resume <run-dir>`.
+Stop a run with Ctrl-C, also while the model is answering, and continue it with `stateframe resume <run-dir>`. After an upgrade it continues in a new run at `<run-dir>-continued`, and the stopped run stays as it was.
 
 With no endpoint flags, `stateframe run` uses the default `hosted` profile: export `DEEPINFRA_API_KEY` and go. To use a local server like the example above, add `--profile r2hc3`. For another hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.
 

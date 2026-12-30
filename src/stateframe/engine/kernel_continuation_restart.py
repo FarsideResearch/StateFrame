@@ -956,6 +956,12 @@ DOCUMENTED_REJECT.update({
     "micrograph_input_skipped": (
         "Micrograph input audits are admitted only when the runtime has the matching micrograph wire."
     ),
+    "run_capsule_restored": (
+        "The saved files of an earlier run are written before the first step, so a restart goes through the capsule again."
+    ),
+    "run_capsule_target_replaced": (
+        "The replacement for a deleted starting file is chosen while the capsule is restored, so a restart chooses it again."
+    ),
     "step_dispatch_binding": (
         "A dispatched action can be retried only under keyed done reconciliation."
     ),

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+SLOT_TOKENS = 262144  # the shipped profile refuses a server without a slot of its context size
 TASK = "Inspect note.txt and report what it says. Do not change any files."
 
 
@@ -74,6 +75,13 @@ def consumer(tmp_path):
     env = {
         name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ
     }
+    if sys.prefix != sys.base_prefix:
+        # A project's Python is not StateFrame's own. Older releases stop when their own is the first python3 in PATH.
+        own = Path(sys.prefix).resolve()
+        env["PATH"] = os.pathsep.join(
+            entry for entry in env.get("PATH", "").split(os.pathsep)
+            if entry and not Path(entry).resolve().is_relative_to(own)
+        )
     env.update(
         HOME=str(home),
         XDG_CONFIG_HOME=str(home / ".config"),
@@ -139,6 +147,10 @@ def model():
         def do_GET(self):
             if self.path in {"/models", "/v1/models"}:
                 self.send_json({"data": [{"id": "holdout-model", "object": "model"}]})
+            elif self.path == "/slots":
+                self.send_json([{"id": 0, "n_ctx": SLOT_TOKENS, "is_processing": False}])
+            elif self.path == "/props":
+                self.send_json({"default_generation_settings": {"n_ctx": SLOT_TOKENS}, "total_slots": 1})
             else:
                 self.send_json({"error": "unsupported probe"}, status=404)
 

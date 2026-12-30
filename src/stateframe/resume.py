@@ -8,9 +8,12 @@ fresh working copy of the start state, and restarts the SAME engine with the SAM
 answered from the recorded responses until it reaches the point where the attempt stopped
 (``replay_tape``), then continues live. Requests stay frame-only throughout: no history is added.
 
-Resume refuses, with the reason, when the run cannot continue truthfully: a different engine release is
-installed, the run already finished, its records are damaged, an engine is still running on it, or the
-last attempt stopped for a reason that replay would only reproduce.
+A run made by another engine release, or stopped at a step limit that is now raised, cannot be replayed; its
+saved work continues in a new run instead (``run_capsule``).
+
+Resume refuses, with the reason, when the run cannot continue truthfully: the run already finished, its
+records are damaged, an engine is still running on it, or the last attempt stopped for a reason that replay
+would only reproduce.
 """
 from __future__ import annotations
 
@@ -833,14 +836,18 @@ def assess(run: Path, *, max_turns: int | None = None, model: str | None = None,
         previous_turns > 0 and type(steps) is int and steps >= previous_turns
         and (budget_stop or (status in outcomes.INCOMPLETE and terminal.get("reason_code") is None))
     )
+    before = (spec.get("continued_from") or {}).get("turns_used")
+    # A continuation records the turns that were left, while --max-turns is for the whole task.
+    counted = (f" after {before} in the earlier run, {before + previous_turns} in all"
+               if type(before) is int and before > 0 else "")
     if stopped_at_limit and turns != 0 and turns <= previous_turns:
         raise ResumeRefused(f"the last attempt stopped at its limit ({status}, step limit "
-                            f"{previous_turns or 'none'}); pass a larger --max-turns (0 = no limit) to continue; "
-                            "the run then restarts live from request 1, because the limit is part of the first request, "
-                            "so that is refused when the stopped attempt changed files")
+                            f"{previous_turns or 'none'}{counted}); pass a larger --max-turns (0 = no limit) to "
+                            "continue. If it changed files, it then continues from them in a new run (a run type that "
+                            "cannot do that is refused); if not, it starts again from request 1")
     if turns != previous_turns and not stopped_at_limit:
         # The step limit is part of request 1: a different one cannot replay the recorded run. Only a run that
-        # stopped AT its limit may raise it (and then restarts live from request 1, with a warning).
+        # stopped AT its limit may raise it (then run_capsule continues its files, or it restarts live when it has none).
         def name(limit: int) -> str:
             return "no limit (0)" if limit == 0 else str(limit)
         raise ResumeRefused(f"this run was started with --max-turns {name(previous_turns)}; resume keeps the original "
@@ -1068,6 +1075,10 @@ def _resumed_time(tape: list[dict[str, object]], pending: dict[str, object] | No
 
 def configured_run_timeout(spec: dict) -> float | None:
     """Read the recorded allowance even when no request countdown is available."""
+    # A continuation starts with what its earlier run had left, not with the whole allowance again.
+    left = (spec.get("continued_from") or {}).get("seconds_left")
+    if type(left) in (int, float) and math.isfinite(left) and left > 0:
+        return float(left)
     values = (spec.get("configuration") or {}).get("values", {})
     allowance = values.get("run_timeout_seconds") if isinstance(values, dict) else None
     if allowance is None:

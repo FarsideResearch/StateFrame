@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from .endpoint import ProviderEpoch
     from .engine.kernel_execution_boundary import Boundary
     from .engine.kernel_hooks import HookSet
+    from .run_capsule import Capsule
 
 PACKAGE = Path(__file__).resolve().parent
 ENGINE_DIR = PACKAGE / "engine"
@@ -797,6 +798,8 @@ class RunOptions:
     run_dir: Path | None = None
     _resolved_run_dir: Path | None = field(default=None, init=False, repr=False)
     _session_context: str = field(default="", init=False, repr=False)
+    # Set only for a run that continues a stopped one (run_continuation).
+    _capsule: Capsule | None = field(default=None, init=False, repr=False)
     _stateframe_home_identity: dict[str, int | str] | None = field(default=None, init=False,
                                                                      repr=False)
     in_place: bool = False
@@ -2718,7 +2721,10 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     else:
         run.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         private_directory(run)
-    work = workcopy.create(options.repo, run / "workspace", admit_snapshot=options._send1_wave4)
+    # A continued run starts from the files its first attempt started from, whatever the repository holds now.
+    start = options.repo if options._capsule is None else options._capsule.source / "parent"
+    work = workcopy.create(start, run / "workspace", admit_snapshot=options._send1_wave4)
+    work.original = options.repo.resolve()
     instructions_record = _resolve_project_instructions(options, work.copy, environment)
     # Read-only reference copy of the starting state; the engine's finish path reads it, and
     # diffs are taken against it (never against the live original, which may change meanwhile).
@@ -2852,7 +2858,7 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     ambient_launch = os.environ.get(launch_switch, "").strip()
     requested_launch = options.extra_env.get(launch_switch, ambient_launch or configured_launch)
     minimal_launch = False
-    if requested_launch is not None:
+    if requested_launch is not None and options._capsule is None:
         from .engine.kernel_turn_launch import enabled as minimal_launch_enabled
 
         try:
@@ -3045,6 +3051,22 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
            and options.checks and not options._checks_discovered else {}),
         **({"mutations": mutation_options} if mutation_options is not None else {}),
     }
+    if options._capsule is not None:
+        from .engine import kernel_run_capsule
+
+        capsule = options._capsule.encoded()
+        descriptor = os.open(run / kernel_run_capsule.FILE_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(capsule)
+            stream.flush()
+            os.fsync(stream.fileno())
+        spec["continued_from"] = {
+            "run": str(options._capsule.source),
+            "run_identity_seed": options._capsule.spec.get("run_identity_seed"), "turns_used": options._capsule.turns_used,
+            "max_turns": options._capsule.max_turns, "files": len(options._capsule.files),
+            "capsule_sha256": hashlib.sha256(capsule).hexdigest(),
+            **({"failed_checks": options._capsule.failed_checks} if options._capsule.failed_checks else {}),
+            **({"seconds_left": options.timeout_s} if options.timeout_s is not None else {})}
     if options._send1_wave4:
         spec[_STARTUP_SPEC_KEY] = True
     if environment.get("STATEFRAME_CONFIG_PROVENANCE") == "on":
@@ -5986,7 +6008,8 @@ def _start_run(options: RunOptions, printer=print) -> dict[str, object]:
             options._context_tokens, options._prompt_budget, how, options._context_env = resolve_context(
                 {**profile, **options.extra_env})
             options._context_display = how
-            options._send1_wave4 = _startup_optimization_enabled()
+            # The startup shortcuts answer from the starting files, which a continued run changes first.
+            options._send1_wave4 = _startup_optimization_enabled() and options._capsule is None
             with _sigterm_as_interrupt():
                 if options._send1_wave4:
                     from .send1_probe_cache import launch_scope
@@ -6107,7 +6130,13 @@ def _restore_run_configuration(resume):
         from .config import configuration_lock
 
         with configuration_lock, ExitStack() as scope:
-            run_dir = Path(run_dir).resolve()
+            from .run_capsule import newest_continuation
+
+            typed = Path(run_dir).resolve()
+            # First, so that the server, the key and the settings all belong to the run that is continued.
+            run_dir = newest_continuation(typed, kwargs.get("printer", print))
+            if run_dir != typed:
+                kwargs.get("printer", print)(f"{typed} was already continued; resuming its newest continuation, {run_dir}")
             try:
                 spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -6194,7 +6223,39 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
     _validate_timeout(timeout_s)
     started = time.monotonic()
     run_dir = run_dir.resolve()
-    state = resume_module.assess(run_dir, max_turns=max_turns, model=model,
+
+    def refuse_if_moved_on(seen: dict | None) -> None:
+        """Another resume may have finished between reading this run and getting its lock."""
+        if run_capsule.newest_continuation(run_dir) != run_dir or run_capsule.read_spec(run_dir) != seen:
+            raise resume_module.ResumeRefused("another resume of this run started meanwhile; nothing was changed. "
+                                              "Run the same command again to continue from its result")
+
+    def continue_from_capsule(stopped: dict) -> dict[str, object]:
+        from . import run_continuation
+
+        if route_cli or routes_file is not None:
+            raise resume_module.ResumeRefused("this run started without per-step models; remove routes to resume")
+        if "project_instructions" in stopped:
+            try:
+                project_instructions.verify_unchanged(stopped["project_instructions"])
+            except project_instructions.InstructionsError as error:
+                raise resume_module.ResumeRefused(str(error)) from error
+        capsule = run_capsule.derive(run_dir, stopped, max_turns=max_turns, replay_external=replay_external)
+        # Held while the continuation runs, so the stopped run cannot be resumed a second time meanwhile.
+        lock = resume_module.hold_run_lock(run_dir)
+        try:
+            refuse_if_moved_on(stopped)
+            return run_continuation.start(capsule, endpoint=endpoint, model=model, timeout_s=timeout_s,
+                                          printer=printer, quiet=quiet, keep_checkpoints=keep_checkpoints,
+                                          keep_run_env=keep_run_env)
+        finally:
+            lock.close()
+
+    from . import run_capsule
+    stopped = run_capsule.read_spec(run_dir)
+    if stopped is not None and run_capsule.other_release(stopped):
+        return continue_from_capsule(stopped)
+    state = resume_module.assess(run_dir, max_turns=run_capsule.own_limit(stopped, max_turns), model=model,
                                  replay_external=replay_external)
     spec: dict = state["spec"]  # type: ignore[assignment]
     if isinstance(recorded_spec, dict) and spec.get("configuration") != recorded_spec.get("configuration"):
@@ -6235,6 +6296,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             spec.setdefault("environment", {})[RUNNER_HOME_IDENTITY_ENV] = json.dumps(
                 current_identity, sort_keys=True, separators=(",", ":"))
             _write_hook_spec(run_dir, spec)
+            stopped = run_capsule.read_spec(run_dir)  # this resume's own change is not another resume
     except (OSError, ValueError, RuntimeError) as error:
         raise resume_module.ResumeRefused("STATEFRAME_HOME_IDENTITY_CHANGED") from error
     try:
@@ -6247,6 +6309,11 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             project_instructions.verify_unchanged(spec["project_instructions"])
         except project_instructions.InstructionsError as error:
             raise resume_module.ResumeRefused(str(error)) from error
+    # Only after every check above: a run whose recorded inputs changed is refused, whatever its limit.
+    raised = state.get("max_turns", spec.get("max_turns")) != spec.get("max_turns")
+    if raised and run_capsule.unsupported(spec) is None and run_capsule.saved_step(run_dir, spec):
+        # A raised limit changes the first request, so nothing recorded can be replayed; the work can be kept.
+        return continue_from_capsule(spec)
     start_context_missing = "hooks" in spec and "start_context" not in spec["hooks"]
     if start_context_missing:
         from .hook_host import rebuild_start_context
@@ -6258,6 +6325,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
         if context is not None:
             spec["hooks"]["start_context"] = context
             _write_hook_spec(run_dir, spec)
+            stopped = run_capsule.read_spec(run_dir)
     if "tool_settings" in spec:
         try:
             settings = ToolSettings.from_dict(spec["tool_settings"])
@@ -6434,6 +6502,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             route_changes = _compare_resume_routes(spec.get("routes"), options._routes, options.route_cli,
                                                    old_default=old_default, new_default=new_default)
             lock = resume_module.hold_run_lock(run_dir)  # noqa: F841 - held until this resume returns
+            refuse_if_moved_on(stopped)
             saved = _capture_saved_work(run_dir, state)
             recovery_value = state.get("parallel_recovery")
             if recovery_value is not None:
@@ -6786,7 +6855,10 @@ def _run(options: RunOptions, started: float, printer=print) -> dict[str, object
     try:
         if options.test_cmd and options.check_cmd:
             raise ValueError("pass either --test-cmd or --check-cmd, not both")
-        if options.check_cmd:
+        if options._capsule is not None:
+            # A continued run keeps the check its first attempt settled on.
+            options.test_cmd = options.check_cmd or options.test_cmd
+        elif options.check_cmd:
             options.test_cmd = options.check_cmd
             options.runner_kind = "generic"
             options.check_source = "command"
@@ -7745,6 +7817,9 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         summary["product_files_changed"] = sorted(set(summary["files_changed"]) - test_paths)
         summary["test_weakening_findings"] = [finding for item in test_changes
                                                for finding in item["weakening"]]
+    if isinstance(spec.get("continued_from"), dict):
+        # The failed checks are reported with the generated checks.
+        summary["continued_from"] = {key: value for key, value in spec["continued_from"].items() if key != "failed_checks"}
     if isinstance(spec.get("resume"), dict):
         summary["resume"] = _resume_record(run_dir, spec["resume"], summary)
     atomic_bytes(run_dir / "tests-after.txt", after["tail"].encode("utf-8"))
@@ -8043,7 +8118,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             summary["applied_in_place"] = []
             summary["in_place_skipped"] = why if skipped is None else f"{skipped}; {why}"
     checks_report = generated_checks.collect(
-        run_dir, delivered_product, spec.get("environment") or {}, provider_sends=summary.get("provider_sends") or 0)
+        run_dir, delivered_product, spec.get("environment") or {}, provider_sends=summary.get("provider_sends") or 0,
+        earlier=(spec.get("continued_from") or {}).get("failed_checks"))
     if checks_report is not None:
         summary["generated_checks"] = checks_report
     if spec.get("skills"):

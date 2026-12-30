@@ -2658,6 +2658,9 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
         rr.REPOS["build"] = Path(spec["parent_snapshot"])
         from kernel_original_tests import configure_parent
         configure_parent(rr.REPOS["build"] if unit_spec is None else run.parents[3] / "parent")
+        if isinstance(continued := spec.get("continued_from"), dict):
+            import kernel_run_capsule
+            kernel_run_capsule.configure(run, continued.get("capsule_sha256"))
         admitted = (spec.get("send1_wave4") is True and resume is None and unit_spec is None
                     and hook_wiring is None and not spec.get("mutations")
                     and spec.get("parallel_mode", "off") == "off")
