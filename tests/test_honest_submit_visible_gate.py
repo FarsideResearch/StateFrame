@@ -1036,6 +1036,46 @@ def test_collection_failure_retries_declared_test_target_after_product_repair(tm
     assert result.accepted, result.refusal_detail
 
 
+@pytest.mark.parametrize("arguments", [["-q", "tests"], ["-x", "-rA", "--strict-markers", "tests"]])
+def test_done_is_accepted_once_code_that_could_not_be_imported_is_written(tmp_path, arguments):
+    from kernel_required_tests import pin_visible_cases
+
+    root = tmp_path / "repo"
+    (root / "tests").mkdir(parents=True)
+    (root / "shop.py").write_text("# calculate_tax will be added by the task\n")
+    source = "from shop import calculate_tax\ndef test_tax(): assert calculate_tax(100, 10) == 10\n"
+    (root / "tests/test_tax.py").write_text(source)
+    (root / "conftest.py").write_text("")
+    runtime = SimpleNamespace(owner=SimpleNamespace(root=root), stateframe_done_is_submit_mode="on")
+    pin_visible_cases(runtime, root, {
+        "msg": "Implement the module.", "test_command": ["python", "-m", "pytest", *arguments],
+        "visible_collection_args": arguments, "public_tests": {"tests/test_tax.py": source}})
+
+    (root / "shop.py").write_text("def calculate_tax(amount, rate): return amount\n")
+    wrong = done(runtime)
+    assert not wrong.accepted and "test_tax" in wrong.refusal_detail
+    (root / "shop.py").write_text("def calculate_tax(amount, rate): return amount * rate / 100\n")
+    result = done(runtime)
+    assert result.accepted, result.refusal_detail
+    assert runtime._visible_cases.nodes == ("tests/test_tax.py::test_tax",)
+
+
+@pytest.mark.parametrize(("command", "options", "targets"), [
+    ("python -m pytest -q tests", ("-q",), ("tests",)),
+    ("pytest -vv --no-header tests unit", ("-vv", "--no-header"), ("tests", "unit")),
+    ("pytest -k tax tests", ("-k", "tax"), ("tests",)),
+    ("pytest --some-plugin-option value tests/a.py", ("--some-plugin-option", "value"), ("tests/a.py",)),
+    *((f"pytest {option} tests", (option,), ("tests",)) for option in (
+        "-qrA", "-vrA", "-kexpr", "-n4", "-pno:x", "-ca.ini", "-Werror", "--co", "--cov-branch", "--forked")),
+    ("pytest -qk tax tests", ("-qk", "tax"), ("tests",)),
+    ("pytest -r A -n 4 tests", ("-r", "A", "-n", "4"), ("tests",)),
+])
+def test_a_bare_directory_after_a_flag_is_a_target(command, options, targets):
+    from kernel_required_tests import _pytest_command_parts
+
+    assert _pytest_command_parts(command) == (options, targets)
+
+
 def test_declared_pytest_option_values_are_kept_with_their_options():
     from kernel_required_tests import _declared_pytest_options
 

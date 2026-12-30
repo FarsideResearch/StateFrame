@@ -85,7 +85,7 @@ def test_off_keeps_plain_argv_and_tape_args(setup):
     tool.execute({"command": "cd /tmp && export X=1"}, "call-1")
     reply = tool.execute({"command": "pwd"}, "call-2")
     assert process.calls[1][0] == ["/bin/sh", "-c", "pwd"]
-    assert str(root) in _output(reply)
+    assert _output(reply).splitlines()[-1] == "."  # the project folder, where every command starts
     assert "shell cwd" not in _output(reply)
     assert "_shell_state" not in tape_for_run().lookup("call-2").args
     assert not (run / kernel_shell_state.STATE_DIR).exists()

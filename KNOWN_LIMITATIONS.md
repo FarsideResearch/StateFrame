@@ -25,6 +25,10 @@ On macOS, a PATH entry that cannot be inspected grants no access to its target. 
 
 Recovery from a broken starting project requires the default pytest command, all original tests protected, matching file selection and complete results for the same cases. It can take additional local test time. It cannot rank two partial repairs by their raw pass counts. Custom commands and incomplete or incomparable results retain the previous fallback.
 
+A test command can hold a plugin option that StateFrame does not know, followed by a bare word such as `tests`. StateFrame cannot tell whether that word is the option's value or a test directory, and treats it as the value. Write the option as `--option=value`, or name the target as `tests/`.
+
+Command output shows the project folder as `.`. A program that prints an absolute path inside the project therefore appears to print a relative one. Compare such paths inside the program instead of reading them from the output. With `STATEFRAME_SHELL_STATE` on, paths are not shortened this way.
+
 Pytest retry details need a recognizable failure summary. Truncated output, ambiguous delimiters and custom reporters can still hide part of an example ID. Extra outcome counts require a matching, complete pytest report. One call means pytest entered a test body. It does not establish that a specific assertion or product operation ran. Mixed totals alone cannot identify which example skipped.
 
 Caller ranking uses a bounded Python source index and recognizable pytest traceback locations. A matching method name does not identify its receiver at runtime. Missing stack frames, aliases, dynamic dispatch and multiple calls on one line can leave the relevant caller unresolved.

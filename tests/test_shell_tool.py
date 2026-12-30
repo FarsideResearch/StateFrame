@@ -84,6 +84,38 @@ def test_roundtrip_and_durable_tape(setup_tool):
     assert tape_for_run().lookup("call-1").completed
 
 
+@pytest.mark.parametrize("inside_run", [True, False])
+def test_a_project_path_in_the_output_works_in_the_next_command(setup_tool, inside_run):
+    make, root, run = setup_tool
+    if inside_run:
+        root = run / "worker" / "repo"
+        root.mkdir(parents=True)
+        (root / "app.py").write_text("VALUE = 1\n")
+    process = LocalProcessBoundary()
+    tool = ShellTool(run, ToolSettings(run_env=False), {}, process)
+    tool.bind(root, {"files": {"app.py": "VALUE = 1\n"}, "scoped_edits": False,
+                     "allowed_product_paths": ["app.py"], "new_file_roots": []}, set())
+    configure_replay(run, active=False)
+
+    def output(command, ident):
+        return tool.execute({"command": command}, ident).observation.split("\n", 2)[2].strip()
+
+    folder = output("pwd", "call-1")
+    listed = output('ls "$PWD"/app.py', "call-2")
+    assert (folder, listed) == (".", "./app.py")
+    assert output(f"cd {folder} && cat {listed}", "call-3") == "VALUE = 1"
+    sibling = output('echo "$PWD-old" "$PWD/x" "($PWD)"', "call-4")
+    assert "-old ./x (.)" in sibling and ".-old" not in sibling
+
+
+def test_the_project_path_is_not_relative_when_a_command_can_start_elsewhere(setup_tool, monkeypatch):
+    make, root, _ = setup_tool
+    tool, _ = make(output=f"{root}/app.py\n".encode())
+    assert tool.execute({"command": "ls"}, "call-1").observation.endswith("\n./app.py\n")
+    monkeypatch.setattr(tool, "shell_state", object())
+    assert tool.start_folder() is None
+
+
 def test_readonly_refuses_write_and_grants_only_scratch(setup_tool):
     make, root, run = setup_tool
     tool, process = make(settings=ToolSettings(shell="read-only", run_env=False))

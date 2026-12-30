@@ -455,6 +455,10 @@ class ShellTool:
         return scan(self.root, exclude=lambda p: bool(self.environment and
                     (self.root / p).is_relative_to(self.environment.root)), **options)
 
+    def start_folder(self) -> Path | None:
+        """The folder every command starts in, or None when a command can start where the last one ended."""
+        return self.root if self.shell_state is None else None
+
     def identity(self) -> str:
         if self.environment:
             if not self._environment_identity_epoch_enabled:
@@ -759,7 +763,7 @@ class ShellTool:
             replacements[str(home)] = "<home>"
         output, omitted_bytes = normalize_output_delivery(delivery_bytes,
             total_bytes=len(delivery_bytes) if mcp_server is not None else result.output_total_bytes,
-            replacements=replacements)
+            replacements=replacements, root=self.start_folder())
         observation = (f"$ {command[:200]}\nexit {'timeout' if result.timed_out else result.exit_code} | "
                        f"{result.wall_seconds:.2f}s | {self.settings.shell} | network {cap.network}\n")
         if custom is not None:

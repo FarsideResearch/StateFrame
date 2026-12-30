@@ -64,6 +64,29 @@ def test_standard_interpreters_are_not_claimed_to_be_a_security_filter():
     assert admit_shell("python -c 'import os; os.system(\"git status\")'", ToolSettings())
 
 
+@pytest.mark.parametrize(("text", "shown"), [
+    ("{root}", "."), ("{root}/a.py:3: error", "./a.py:3: error"), ("a:{root}:b", "a:.:b"), ("--p={root}", "--p=."),
+    ("('{root}/x.py')", "('./x.py')"), ("cc -I{root}/inc -L{root}", "cc -I./inc -L."), ("-I{root}", "-I."),
+    # ".." would name the parent folder.
+    ("Built in {root}.", "Built in ./."), ("Built in {root}. Next", "Built in ./. Next"),
+])
+def test_the_start_folder_is_shown_as_a_usable_path(tmp_path, text, shown):
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert normalize_output(text.format(root=root).encode(), root=root) == shown
+
+
+@pytest.mark.parametrize("text", [
+    "/mnt{root}/a", "file://{root}/a", "file:{root}/a", "x{root}", "{root} old/a", "{root}~", "{root}@2", "{root}+x",
+    "{root}-old/a", "{root}.bak", "{root}2/a", "{root}_x",
+])
+def test_other_paths_that_contain_the_start_folder_are_left_alone(tmp_path, text):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (tmp_path / "repo old").mkdir()
+    assert normalize_output(text.format(root=root).encode(), root=root) == text.format(root=root)
+
+
 def test_normalization_preserves_meaning_and_bounds_utf8():
     assert normalize_output(b"\x1b[31mred\x1b[0m\n10%\r20%\r100%\n") == "red\n100%\n"
     assert normalize_output(b"/run/work/x /run/y pid=123 duration=3s", replacements={
