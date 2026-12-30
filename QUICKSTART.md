@@ -29,6 +29,8 @@ If StateFrame automatically selects `compileall`, the final build checks new Pyt
 
 When a generated check uses `asyncio.run`, look for its test result in the run summary. Review confirms that the check appears consistent with your request. Only running the test can show whether the code passes it. The summary also lists generated checks that still fail or were not run on the delivered files. A model writes these checks, so review them against your request.
 
+After a rejected edit, a successful foreground shell command such as `cat shop/pricing.py` keeps its output in the latest tool reply. With a complete matching record and no changes to the workspace or the run's Python environment, the prior refusal still points to the rejected edit. A passing test result still requires a check.
+
 Each run prints its run directory. Pass that path to `stateframe inspect` to review the final check status. For example, `UNVERIFIED` means the run did not establish that its saved work passed. Review `final.diff` and run the outstanding checks before applying it. When a check covers several test files, one failing file makes the result the model sees `FAIL`.
 
 Stop a run with Ctrl-C, also while the model is answering, and continue it with `stateframe resume <run-dir>`.

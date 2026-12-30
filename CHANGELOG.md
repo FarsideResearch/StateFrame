@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.63 (2026-12-30)
+
+- **Keep the actual refusal after shell inspection.** A successful command that leaves the workspace and the run's Python environment unchanged stays in the tool's reply and is omitted from the refusal summary when StateFrame can verify its full recorded observation. Earlier refusals stay visible.
+
 ## 0.12.62 (2026-12-28)
 
 - **Keep interrupted checks open.** If one selected test passes and another stops, the earlier pass no longer makes the whole group look successful. StateFrame can continue once it verifies that every check finished or stopped cleanly. The interrupted check still needs a result.

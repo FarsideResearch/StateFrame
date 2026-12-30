@@ -2,6 +2,11 @@
 
 The automatic Python build checks syntax. It cannot establish that imports resolve or that the program behaves correctly. Only the final build accounts for the complete set of new Python files. Earlier feedback can still reflect the initial selection. If StateFrame cannot fit the exact file selection within its command limits, it reports a check problem. An explicit command keeps the file selection you gave it.
 
+A successful foreground shell command can still appear in the refusal summary when its
+matching execution record is unavailable or the step ledger clipped the observation.
+A complete ledger observation can itself summarize or omit raw command output, such as
+binary bytes. A successful shell observation does not establish that project checks passed.
+
 The next request can still contain a partial shell reply. StateFrame can keep a complete foreground file summary only when it matches the saved command and numeric exit status and fits the request limits. A timeout or a missing record can leave the summary incomplete. Check the workspace changes before repeating the command.
 
 On a task without a configured check, the automatic acceptance checklist holds 64 entries. One instruction may need several entries. If a required check is left out, review the saved files and the first omitted check before applying changes. A successful syntax check alone cannot establish full coverage.

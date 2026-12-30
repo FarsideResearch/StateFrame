@@ -512,7 +512,8 @@ class StepLedger:
 
     def public(self, *, current_binding: dict | None = None,
                working_source_path: str | None = None,
-               complete_latest_read: bool = False) -> dict:
+               complete_latest_read: bool = False,
+               workspace_root: object = None) -> dict:
         edits = [record for record in self.records if record['changes']]
         current = current_binding if current_binding is not None else (
             self.full_record(-1)['after_binding'] if self.records else {})
@@ -572,6 +573,8 @@ class StepLedger:
         # invocation of the same requested check supersedes its old feedback.
         checks: dict[str, int] = {}
         negatives: list[int] = []
+        shell_tape = None
+        shell_tape_checked = False
         for index, record in enumerate(self.records):
             if record['tool'] == 'run_tests':
                 checks.pop(record['target'], None)
@@ -580,6 +583,17 @@ class StepLedger:
                     'RED', 'FAILED', 'REFUSED', 'REFUSED_PREDISPATCH', 'DENIED_PATH',
                     'REJECTED_CONTRACT', 'REJECTED', 'NO_OP', 'ERROR', 'TIMEOUT',
                     'REPEAT_SUPPRESSED', 'REFUSED_SERIES'}:
+                if workspace_root is not None and record['tool'] == 'shell' and record['result'] == 'NO_OP':
+                    if not shell_tape_checked:
+                        from kernel_native_shell_calls import (
+                            active_shell_tape,
+                            completed_shell_observation,
+                        )
+
+                        shell_tape = active_shell_tape(workspace_root)
+                        shell_tape_checked = True
+                    if shell_tape is not None and completed_shell_observation(record, shell_tape):
+                        continue
                 negatives.append(index)
         last = self.full_record(-1) if self.records else None
         return {'recent_test_feedback': [retained(index) for index in list(checks.values())[-3:]],

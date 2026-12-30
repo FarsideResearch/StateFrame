@@ -9,16 +9,65 @@ what the effect inspection recorded: the calls after it go on while the files ar
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from kernel_native_prefix import require
+
+if TYPE_CHECKING:
+    from kernel_tool_tape import ToolTape
 
 TOOL = "shell"
 HELD_CODE = "HELD_AFTER_SHELL"
 _FILE_GROUPS = ("product_files", "harness_files")
 # What a command can change besides files: installed packages. Policy and scope never move.
 _AUTHORITY_KEYS = ("policy_identity", "authorization_scope", "tenant_identity")
+
+
+def active_shell_tape(workspace_root: object) -> ToolTape | None:
+    """Use the already configured host, without activating shell for presentation."""
+    host_module = sys.modules.get("kernel_shell_tool")
+    tape_module = sys.modules.get("kernel_tool_tape")
+    if host_module is None or tape_module is None:
+        return None
+    shell = host_module.service()
+    if shell is None or shell.root is None or shell.root != workspace_root:
+        return None
+    try:
+        tape = tape_module.tape_for_run()
+    except tape_module.ToolTapeError:
+        return None
+    return tape if tape.path == shell.run_dir / "tool-tape.jsonl" else None
+
+
+def completed_shell_observation(row: Mapping[str, object], tape: ToolTape) -> bool:
+    """Verify the short, effect-free native closure against its exact taped call."""
+    if row.get("changes") != [] or row.get("observation_omitted_chars") != 0:
+        return False
+    call_id = row.get("tool_call_id")
+    receipt_ids = row.get("receipt_ids")
+    if (not isinstance(call_id, str) or not call_id or not isinstance(receipt_ids, list)
+            or len(receipt_ids) != 1 or not isinstance(receipt_ids[0], str) or not receipt_ids[0]):
+        return False
+    record = tape.lookup(call_id)
+    if (record is None or not record.completed or record.tool != "shell"
+            or type(record.exit_code) is not int or record.exit_code != 0
+            or record.pre_manifest_digest != record.post_manifest_digest
+            or record.env_identity != record.post_env_identity
+            or not isinstance(record.args, Mapping) or not isinstance(record.observation, str)
+            or record.observation != row.get("observation")):
+        return False
+    command = record.args.get("command")
+    if (not isinstance(command, str) or not record.observation.startswith(f"$ {command[:200]}\nexit 0 | ")
+            or "\nrestored (not allowed): " in record.observation
+            or "this command and put back; " in record.observation):
+        return False
+    from kernel_measurement import digest
+
+    arguments = {key: value for key, value in record.args.items() if key not in {"why", "reason", "_shell_state"}}
+    return row.get("arguments_hash") == digest(arguments)
 
 
 def _signal_number(exit_code: object) -> int | None:

@@ -465,8 +465,11 @@ def _refusal_rows(runtime: object, frame: Mapping[str, object]) -> list[dict[str
             pass
     step_ledger = getattr(runtime, "step_ledger", None)
     step_records = getattr(step_ledger, "records", None)
+    native_row_start = len(sources)
     if isinstance(step_records, Sequence) and not isinstance(step_records, (str, bytes, bytearray)):
         sources.extend(step_records)
+    shell_tape = None
+    shell_tape_checked = False
     decision = _as_mapping(getattr(runtime, "_last_completion_decision", None))
     if decision is not None and decision.get("accepted") is not True:
         decision_row = {
@@ -491,6 +494,17 @@ def _refusal_rows(runtime: object, frame: Mapping[str, object]) -> list[dict[str
         row = _as_mapping(raw)
         if row is None:
             continue
+        if index >= native_row_start and row.get("tool") == "shell" and row.get("result") == "NO_OP":
+            if not shell_tape_checked:
+                from kernel_native_shell_calls import (
+                    active_shell_tape,
+                    completed_shell_observation,
+                )
+
+                shell_tape = active_shell_tape(getattr(getattr(runtime, "owner", None), "root", None))
+                shell_tape_checked = True
+            if shell_tape is not None and completed_shell_observation(row, shell_tape):
+                continue
         action = _as_mapping(row.get("action"))
         combined = " ".join(str(row.get(key, "")) for key in ("status", "result", "outcome", "reason", "detail", "observation"))
         if action is not None:
