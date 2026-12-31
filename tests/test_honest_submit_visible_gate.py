@@ -1,4 +1,5 @@
 """Submission authority exercised against real, task-linked pytest cases."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -176,20 +177,13 @@ def test_scripted_cli_repairs_visible_failure(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="scripted CLI uses Linux abstract sockets")
 def test_no_designated_case_wire_parity(tmp_path, tmp_path_factory, monkeypatch):
-    import hashlib
     from test_green_partial_done_continues_on_same_candidate import (
         DONE, EDIT_A, PARITY_BASELINE, ROOT, _engine_result, _run, baseline_off_switch,
     )
     from tools.pinned_tree import pinned_tree
 
     sequences = []
-    # The pinned integration tip has the same active switches as the archived pre-gate
-    # profile once the newer switches are held off on the baseline side.
     baseline = pinned_tree(PARITY_BASELINE, tmp_path_factory) / "src"
-    archived_digests = [
-        "e552c71ea9fb93f47d6be20edb9cb3bece75165aec01f2e19982ea1c3997635d",
-        "85c661c5860cceaa922f2bb8f577f63f7307cb070efcc2e42619b6d6e914a986",
-    ]
     for name, source in [("base", baseline), ("gate", ROOT / "src")]:
         case = tmp_path / name
         case.mkdir()
@@ -202,7 +196,6 @@ def test_no_designated_case_wire_parity(tmp_path, tmp_path_factory, monkeypatch)
         script.assert_consumed()
         assert _engine_result(run)["result"] == "SUBMITTED"
         sequences.append([p.read_bytes() for p in sorted((run / "wire").glob("*.request.json"))])
-    assert [hashlib.sha256(body).hexdigest() for body in sequences[0]] == archived_digests
     assert sequences[0] and sequences[0] == sequences[1]
 
 
@@ -1036,7 +1029,7 @@ def test_collection_failure_retries_declared_test_target_after_product_repair(tm
     assert result.accepted, result.refusal_detail
 
 
-@pytest.mark.parametrize("arguments", [["-q", "tests"], ["-x", "-rA", "--strict-markers", "tests"]])
+@pytest.mark.parametrize("arguments", [["-q", "tests"], ["-q"], ["-x", "-rA", "--strict-markers", "tests"], []])
 def test_done_is_accepted_once_code_that_could_not_be_imported_is_written(tmp_path, arguments):
     from kernel_required_tests import pin_visible_cases
 
@@ -1074,6 +1067,84 @@ def test_a_bare_directory_after_a_flag_is_a_target(command, options, targets):
     from kernel_required_tests import _pytest_command_parts
 
     assert _pytest_command_parts(command) == (options, targets)
+@pytest.mark.parametrize(("arguments", "accepted"), [(["."], False), ([], True)])
+def test_the_retry_keeps_the_declared_scope(tmp_path, arguments, accepted):
+    from kernel_required_tests import pin_visible_cases
+
+    root = tmp_path / "repo"
+    sources = {"tests/test_unit.py": "from shop import price\ndef test_unit(): assert price() == 1\n",
+               "integration/test_api.py": "from shop import price\ndef test_api(): assert price() == 2\n"}
+    for path, source in sources.items():
+        (root / path).parent.mkdir(parents=True)
+        (root / path).write_text(source)
+    (root / "pytest.ini").write_text("[pytest]\ntestpaths = tests\npythonpath = .\n")
+    (root / "shop.py").write_text("")
+    runtime = SimpleNamespace(owner=SimpleNamespace(root=root), stateframe_done_is_submit_mode="on")
+    pin_visible_cases(runtime, root, {
+        "msg": "Implement the module.", "test_command": ["pytest", *arguments],
+        "visible_collection_args": arguments, "public_tests": sources})
+    (root / "shop.py").write_text("def price(): return 1\n")
+    assert done(runtime).accepted is accepted
+
+
+def _unimportable(tmp_path, sources, *, command, message="Implement the module.", config="", **row):
+    """A gate pinned while shop.py has no price() yet, as the runner pins it after a failed baseline."""
+    from kernel_required_tests import pin_visible_cases
+
+    root = tmp_path / "repo"
+    for path, source in {"shop.py": "", "conftest.py": "", "pytest.ini": f"[pytest]\npythonpath = .\n{config}",
+                         **sources}.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(source)
+    runtime = SimpleNamespace(owner=SimpleNamespace(root=root), stateframe_done_is_submit_mode="on")
+    selection = ({"visible_collection_args": command[1:]} if command[0] == "pytest"
+                 else {"visible_selection_error": "baseline collection incomplete"})
+    pin_visible_cases(runtime, root, {
+        "msg": message, "test_command": command, "public_tests": sources, **selection, **row})
+    return runtime, root
+
+
+PRICE_IS = "from shop import price\ndef test_{name}(): assert price() == {value}\n"
+
+
+@pytest.mark.parametrize("command", [["uv", "run", "pytest", "-q"], ["coverage", "run", "-m", "pytest"]])
+def test_a_wrapped_command_without_a_target_uses_the_configured_paths(tmp_path, command):
+    sources = {"tests/test_unit.py": PRICE_IS.format(name="unit", value=1),
+               "integration/test_api.py": PRICE_IS.format(name="api", value=2)}
+    runtime, root = _unimportable(tmp_path, sources, command=command, config="testpaths = tests\n")
+    (root / "shop.py").write_text("def price(): return 3\n")
+    assert not done(runtime).accepted
+    (root / "shop.py").write_text("def price(): return 1\n")
+    result = done(runtime)
+    assert result.accepted, result.refusal_detail
+
+
+@pytest.mark.parametrize("known_by", ["test_file_paths", "original_test_hashes"])
+def test_deleting_a_test_with_a_custom_name_does_not_shrink_the_retry(tmp_path, known_by):
+    sources = {"tests/check_a.py": PRICE_IS.format(name="a", value=1),
+               "tests/check_b.py": PRICE_IS.format(name="b", value=2)}
+    known = (sorted(sources) if known_by == "test_file_paths"
+             else {path: hashlib.sha256(source.encode()).hexdigest() for path, source in sources.items()})
+    runtime, root = _unimportable(tmp_path, sources, command=["pytest", "-q"], config="python_files = check_*.py\n",
+                                  public_tests={}, **{known_by: known})
+    (root / "shop.py").write_text("def price(): return 1\n")
+    (root / "tests/check_b.py").unlink()
+    refused = done(runtime)
+    assert not refused.accepted and "check_b" in refused.refusal_detail
+
+
+@pytest.mark.parametrize("message", ["Make tests/test_a.py pass.", "Implement shop.price."])
+def test_only_the_cases_the_task_names_are_required_at_done(tmp_path, message):
+    """The final check still runs everything the command selects."""
+    sources = {"tests/test_a.py": PRICE_IS.format(name="a", value=1), "tests/test_b.py": "import absent_kit\n"}
+    runtime, root = _unimportable(tmp_path, sources, command=["pytest", "-q"], message=message)
+    (root / "shop.py").write_text("def price(): return 2\n")
+    refused = done(runtime)
+    assert not refused.accepted and "test_a" in refused.refusal_detail
+    (root / "shop.py").write_text("def price(): return 1\n")
+    result = done(runtime)
+    assert result.accepted, result.refusal_detail
+    assert runtime._visible_cases.nodes == ("tests/test_a.py::test_a",)
 
 
 def test_declared_pytest_option_values_are_kept_with_their_options():

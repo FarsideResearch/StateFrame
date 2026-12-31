@@ -978,8 +978,14 @@ def execute_current(root: Path, state: dict, journal: object,
                     visible_check: Callable[[], bool | VisibleCheckResult] | None = None,
                     visible_recheck: tuple[str, str] | None = None,
                     run_witnesses: bool = True,
+                    continue_waiting: bool = False,
                     ) -> tuple[WitnessVerdict, ...]:
-    """Execute active witnesses once against the current revision and publish host receipts."""
+    """Execute active witnesses once against the current revision and publish host receipts.
+
+    ``continue_waiting`` marks a new solver step: with the finish panel, checks the time limit
+    left out then run on the unchanged tree. A restored step passes False, so it rebuilds the
+    request it saved.
+    """
     from kernel_blind_witness import (
         WITNESS_PROCESS_TIMEOUT_SECONDS,
         _witness_records,
@@ -1022,8 +1028,13 @@ def execute_current(root: Path, state: dict, journal: object,
     } if use_frozen else None
     available = {ident: source is not None for ident, source in frozen.items()} if frozen is not None else None
     same_revision = previous.get("revision") == revision and bool(previous.get("decomp_atoms")) == routing
+    from kernel_finish_panel import enabled as finish_panel_enabled
+    from kernel_witness_bounds import waiting
+
+    first_runs_free = finish_panel_enabled()
     if (visible_recheck is None and same_revision and previous.get("sources") == sources
-            and previous.get("frozen_available") == available):
+            and previous.get("frozen_available") == available
+            and not (continue_waiting and first_runs_free and waiting(previous, [ident for ident in sources if ident not in bindings]))):
         cached = current_verdicts(state)
         if routing or not any(workspace_unavailable(verdict) for verdict in cached):
             if routing:
@@ -1048,8 +1059,12 @@ def execute_current(root: Path, state: dict, journal: object,
     # Focused failing check: verbose runs record the failing witness line per receipt.
     focus_lines = _focus_capture_lines(previous) if use_frozen else None
     focused = _focused_ident(state) if focus_lines is not None else None
-    order = (plan.order(list(sources), first=focused) if plan is not None and focused
-             else plan.order(list(sources)) if plan is not None else list(sources))
+    failing = {ident for ident, old in earlier.items()
+               if any(row.outcome == "product_red" for row in old)} if first_runs_free else ()
+    known_regressions = previous.get("regressed", {}) if first_runs_free else {}
+    regressed_idents = {ident for ident, old in earlier.items()
+                        if any(row.receipt_id in known_regressions for row in old)}
+    order = plan.order(list(sources), first=focused, failing=failing) if plan is not None else list(sources)
     for ident in order:
         source = sources[ident]
         if (ident in prior_rows and previous["sources"].get(ident) == source
@@ -1076,7 +1091,8 @@ def execute_current(root: Path, state: dict, journal: object,
                     unrouted.extend(kept)
                 rows.extend(kept)
                 continue
-            reason = plan.admit()
+            first_run = first_runs_free and plan.never_run(ident)
+            reason = plan.admit(first_run=first_run, regressed=ident in regressed_idents)
             if reason is not None:
                 # Not run this revision: the last result keeps its own (older) revision.
                 plan.note_skipped(ident, reason)
@@ -1086,7 +1102,7 @@ def execute_current(root: Path, state: dict, journal: object,
                 # Admission still records a setup diagnostic, but no file starts.
                 plan.note_observed(ident)
             else:
-                plan.note_run(ident)
+                plan.note_run(ident, counted=not (first_run or ident in regressed_idents))
         expand_case = "witness_id" in source
         trace_options = {"retain_product_frame": True} if ident in generated else {}
         if ident in bindings:
@@ -1326,6 +1342,21 @@ def regressed_receipts(state: object) -> frozenset[str]:
     rail = _rail_state(state)
     execution = rail.get(_STATE_KEY) if rail is not None else None
     return frozenset(execution.get("regressed", {})) if isinstance(execution, Mapping) else frozenset()
+
+
+def own_regressions(state: object) -> frozenset[str]:
+    """Receipt ids of failures whose own check passed earlier in the run.
+
+    ``regressed_receipts`` also holds every failure first seen after a change broke one of the
+    project's checks. Those checks may never have passed.
+    """
+    rail = _rail_state(state)
+    execution = rail.get(_STATE_KEY) if rail is not None else None
+    if not isinstance(execution, Mapping):
+        return frozenset()
+    regressed, passed = execution.get("regressed", {}), execution.get("passed", {})
+    return frozenset(row["receipt_id"] for row in execution.get("receipts", ())
+                     if row["receipt_id"] in regressed and row["node_id"] in passed)
 
 
 def reds_are_current(state: object, *, require_root: bool = False) -> bool:

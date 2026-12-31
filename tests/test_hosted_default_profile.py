@@ -41,17 +41,20 @@ HOSTED_DELTA = {
     "STATEFRAME_SPEC_SOURCES_MAX_SECTIONS": "4",
     "STATEFRAME_SPEC_SOURCES_SECTION_BYTES": "2048",
     "STATEFRAME_SPEC_SOURCES_TOTAL_BYTES": "16384",
-    # Generated checks that contradict the task documents are retired before they are written,
-    # by one bounded reasoning side call per check (hosted model only).
+    # Generated checks that contradict the task documents are withheld by one bounded reasoning
+    # side call per check, made when the check first fails (hosted model only).
     "STATEFRAME_CHECK_VALIDATOR": "on",
     "STATEFRAME_CHECK_VALIDATOR_MAX_CALLS": "40",
     "STATEFRAME_CHECK_VALIDATOR_MAX_TOKENS": "8000",
     "STATEFRAME_CHECK_VALIDATOR_REASONING_EFFORT": "low",
+    "STATEFRAME_CHECK_VALIDATOR_TIMING": "first_failure",
     # Ordinary witness files stop starting at 12 runs or 90 seconds, never-run files first.
     "STATEFRAME_WITNESS_MAX_RUNS": "12",
     "STATEFRAME_WITNESS_REVISION_BUDGET_S": "90",
     # One validated failing generated check is shown in full on every request while it fails.
     "STATEFRAME_FOCUSED_RED": "on",
+    "STATEFRAME_FINISH_PANEL": "on",
+    "STATEFRAME_RECENT_COMMANDS": "on",
     # Main requests list the task's requirement sentences until the first edit is applied.
     "STATEFRAME_REQUIREMENT_ACCOUNTING": "on",
 }
@@ -64,10 +67,10 @@ SPEC_SOURCE_SWITCHES = (
 )
 CHECK_VALIDATOR_SWITCHES = (
     "STATEFRAME_CHECK_VALIDATOR", "STATEFRAME_CHECK_VALIDATOR_MAX_CALLS", "STATEFRAME_CHECK_VALIDATOR_MAX_TOKENS",
-    "STATEFRAME_CHECK_VALIDATOR_REASONING_EFFORT",
+    "STATEFRAME_CHECK_VALIDATOR_REASONING_EFFORT", "STATEFRAME_CHECK_VALIDATOR_TIMING",
 )
 # Hosted-only switches added after the R1 gate run: in the delta, absent from its launch environment.
-FOCUSED_RED_SWITCHES = ("STATEFRAME_FOCUSED_RED",)
+FOCUSED_RED_SWITCHES = ("STATEFRAME_FOCUSED_RED", "STATEFRAME_FINISH_PANEL", "STATEFRAME_RECENT_COMMANDS")
 REQUIREMENT_ACCOUNTING_SWITCHES = ("STATEFRAME_REQUIREMENT_ACCOUNTING",)
 HOSTED_DELTA_ADDED_AFTER_GATE_RUN = ("STATEFRAME_REMOTE_SILENCE_CAP_S", *SPEC_SOURCE_SWITCHES,
                                      *CHECK_VALIDATOR_SWITCHES, *FOCUSED_RED_SWITCHES,

@@ -769,8 +769,10 @@ def _normalize_immediate_base_intake(current_wire: bytes, baseline_wire: bytes) 
     """Keep an existing intake block; prove the addition only for older baselines."""
     marker = "[NAVBASICS intake orientation]"
     baseline_task = json.loads(baseline_wire)["messages"][1]["content"]
+    current_task = json.loads(current_wire)["messages"][1]["content"]
+    if marker not in baseline_task and marker not in current_task:
+        return current_wire  # no release has the block any more: compare the whole request
     if marker in baseline_task:
-        current_task = json.loads(current_wire)["messages"][1]["content"]
         assert baseline_task.count(marker) == current_task.count(marker) == 1
         return current_wire
     return _remove_proven_intake_addition(current_wire, baseline_wire)
@@ -789,6 +791,7 @@ def test_intake_normalizer_keeps_existing_base_wire_and_detects_other_changes():
     assert _normalize_immediate_base_intake(changed, wire) == changed
     assert _masked_wire_sha256(changed) != _masked_wire_sha256(wire)
     missing_intake = wire.replace(b"[NAVBASICS intake orientation]", b"[missing intake orientation]")
+    assert _normalize_immediate_base_intake(missing_intake, missing_intake) == missing_intake
     with pytest.raises(AssertionError):
         _normalize_immediate_base_intake(missing_intake, wire)
 

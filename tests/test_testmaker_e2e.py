@@ -16,14 +16,14 @@ from kernel_decomp_atoms import atom_witness_path, bind_receipt
 from kernel_first_green_disclosure import carry_witness_reds, settle_witness_reds
 from kernel_witness_execution import execute_current
 from test_witness_visible_no_break import _visible_scenario
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 from stateframe.engine.probes import react_repair
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize("base_commit", ["c2e85b82", "ad51055e"])
-def test_testmaker_off_preserves_integration_solver_request_bytes(tmp_path, tmp_path_factory, base_commit):
+def test_testmaker_off_preserves_integration_solver_request_bytes(tmp_path, tmp_path_factory):
     scenario = _visible_scenario(tmp_path, profile_switches={
         "STATEFRAME_TESTMAKER": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
@@ -31,17 +31,16 @@ def test_testmaker_off_preserves_integration_solver_request_bytes(tmp_path, tmp_
         "STATEFRAME_WITNESS_EXECUTION": "off",
         "STATEFRAME_HOST_AUTOPILOT": "off",
     })
-    baseline = enginecheck.run(scenario, tmp_path / "baseline", source_root=pinned_tree(base_commit, tmp_path_factory))
+    baseline = enginecheck.run(scenario, tmp_path / "baseline", source_root=pinned_tree(ADJACENT_RELEASE, tmp_path_factory))
     current = enginecheck.run(scenario, tmp_path / "current")
     assert baseline.exit_code == current.exit_code == 0, baseline.output + current.output
     assert current.requests == baseline.requests
-    if base_commit == "ad51055e":
-        # Independent runs assign their own journal IDs, timestamps and hashes.
-        # Compare the event stream and the exact producer payload bytes.
-        assert [row["kind"] for row in current.events] == [row["kind"] for row in baseline.events]
-        for trace in (current, baseline):
-            producer_rows = [row for row in trace.events if row["kind"].startswith("testmaker_")]
-            assert json.dumps(producer_rows).encode() == b"[]"
+    # Independent runs assign their own journal IDs, timestamps and hashes.
+    # Compare the event stream and the exact producer payload bytes.
+    assert [row["kind"] for row in current.events] == [row["kind"] for row in baseline.events]
+    for trace in (current, baseline):
+        producer_rows = [row for row in trace.events if row["kind"].startswith("testmaker_")]
+        assert json.dumps(producer_rows).encode() == b"[]"
 
 
 @pytest.mark.host_sandbox

@@ -36,6 +36,10 @@ def install() -> None:
 
     def render(runtime: object) -> str:
         text = original_render(runtime)
+        from kernel_finish_panel import submission_view
+
+        if submission_view(runtime) is not None:
+            return text
         return text.replace(
             "done now: submits uncertified",
             "done now: host admission is not established; completion remains unresolved",

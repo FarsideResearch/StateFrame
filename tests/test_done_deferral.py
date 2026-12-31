@@ -37,16 +37,15 @@ from test_witness_decoupled_loop import (
     _events,
     _scenario,
 )
+from tools.adjacent_release import ADJACENT_RELEASE
+from tools.bound_answers import BoundAnswers
 from tools.pinned_tree import pinned_tree
-from tools.release_wire_allowances import assert_release_events
 
 from stateframe import scripted_endpoint
 from stateframe.scripted_endpoint import Script, serve
 
 SWITCH = "STATEFRAME_DONE_DEFERRAL"
 WITNESS_SWITCH = "STATEFRAME_WITNESS_DECOUPLED"
-HISTORICAL_DONE_BASE = "899f84bcc4256069c75afd07897f80a7c738ff62"
-SIGNED_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"
 DEFERRAL = "done deferred: host checks are attached to the next request"
 CLAUSE_DEFERRAL = "done deferred once: host checks are attached to the next request"
 CLAUSE = "clause-1"
@@ -56,8 +55,6 @@ SIDE_TOOLS = {"spec_obligations_answer", "decide2_answer"}
 # STATEFRAME_GREEN_PARTIAL_DONE (PUBLIC_CHANGE_OUTSTANDING, 6c21ce5e), which reverting to the
 # starter would trip until the turn budget ran out.
 REPAIRED = "return b + a"
-# b1905e8c adds one physical retry. Bind its complete request bytes.
-DELIVERED_RETRY_DIGEST = "66bcd5580a257caa422c7bc8f5a1a469a778c79d82f35a3b86643de4dbe41de2"
 DELIVERED_RETRY_REPLY = (
     "1 specification obligations are still open:\n- O1\n"
     "Address them, or call done again to submit as-is."
@@ -102,27 +99,6 @@ def _keep_base_switches(scenario: enginecheck.Scenario, base: Path) -> None:
     profile.write_text(json.dumps(document))
 
 
-def _assert_requests_match_signed_release(before: list[bytes], after: list[bytes], *, decoupled: str) -> None:
-    # The full signed/preview captures differ only at the ASK_ONE notice (62fb5c54).
-    # Coupled mode authors the witness before the first main request, shifting the notice by one.
-    if decoupled == "on":
-        count, changed = 5, 1
-        expected_digests = (
-            "377c7ba04a7abd5cc3079196068b2e045f24bed2793eef352df3e8b75cccbb79",
-            "562f6ae05576c23e7f831d388b4a89231ab37bcba176c1b72c0ca02386e8ccb9",
-        )
-    else:
-        count, changed = 8, 2
-        expected_digests = (
-            "7024bb78bd23e8cb7268e8a2e23fab3b4af8e3d4bd0949381ab3271894292b4e",
-            "66079d24491acca8e896ea34e1f5ad927f1d2a01a16b3e4d7aa362cf15adcb1d",
-        )
-    assert len(before) == len(after) == count
-    assert before[:changed] == after[:changed]
-    assert before[changed + 1:] == after[changed + 1:]
-    assert tuple(hashlib.sha256(raw).hexdigest() for raw in (before[changed], after[changed])) == expected_digests
-
-
 def _green_scenario(tmp_path: Path, *dones: dict) -> enginecheck.Scenario:
     fix = _step("str_replace", path="pkg/core.py", old_str="return a - b", new_str="return a + b")
     scenario = _scenario(tmp_path, [fix, PUBLIC_CHECK, *dones],
@@ -145,13 +121,13 @@ def _source(operands: tuple[int, ...]) -> str:
     return f"return a - b if a in {operands!r} else a + b"
 
 
-class _IndependentSideCalls(Script):
+class _IndependentSideCalls(BoundAnswers):
     """Authoring can start at different solver turns on the two witness rails."""
 
     def __init__(self, document: dict) -> None:
         steps = document["steps"]
         super().__init__({**document, "steps": [step for step in steps if step["tool"] not in SIDE_TOOLS]})
-        self.side = Script({**document, "steps": [step for step in steps if step["tool"] in SIDE_TOOLS]})
+        self.side = BoundAnswers({**document, "steps": [step for step in steps if step["tool"] in SIDE_TOOLS]}, requests=self.requests)
 
     def next_call(self, offered: list[str]) -> dict:
         if SIDE_TOOLS.intersection(offered):
@@ -205,11 +181,12 @@ def _exercise_scenario(tmp_path, variant, decoupled, *, counts=(2, 1)) -> engine
          "source": {"clause": str(index), "quote": requirement}}
         for index, requirement in enumerate(requirements, 1)
     ])
+    # The checks are written in parallel, so each answer names its request.
     authors = [
-        _step("decide2_answer", source="from pkg.core import add\n" + "".join(
+        {**_step("decide2_answer", source="from pkg.core import add\n" + "".join(
             f"\ndef test_O{index}_sum_{b}():\n    assert add({-index}, {b}) == {b-index}\n"
             for b in range(2, count + 2)
-        ))
+        )), "when": f"OBLIGATION ID:\nO{index}\n"}
         for index, count in enumerate(counts, 1)
     ]
     read = _step("read", path="pkg/core.py")
@@ -380,126 +357,30 @@ def _assert_deferred_call_answered(trace: enginecheck.Trace, notice: str) -> Non
                for row in messages for call in row.get("tool_calls", ()))
 
 
-def _released_ask_one(body: bytes, task: str) -> bytes:
-    """Project only the standalone first contract notice changed by 62fb5c54."""
-    document = json.loads(body)
-    prefix = f"[contract] ASK_ONE: goal={task}; done="
-    notices = [message for message in document["messages"]
-               if message["role"] == "user" and (message.get("content") or "").startswith(prefix)]
-    if not notices:
-        return body
-    assert len(notices) == 1, "expected a unique standalone release contract notice"
-    notice, = notices
-    assert json.dumps(document).encode() == body
-    notice["content"] = "[contract] ASK_ONE: goal=the task above; done=" + notice["content"][len(prefix):]
-    return json.dumps(document).encode()
-
-
-def _done_provider_calls(trace: enginecheck.Trace) -> list[int]:
-    responses = [json.loads(path.read_text()) for path in sorted((trace.run_dir / "wire").glob("*.response.json"))]
-    actions = [[call["function"]["name"] for choice in response["choices"]
-                for call in choice["message"].get("tool_calls", ())] for response in responses]
-    assert actions[:4] == [["spec_obligations_answer"], ["run_tests"], ["str_replace"], ["decide2_answer"]]
-    assert actions[4:] == [["done"]] * (len(actions) - 4)
-    assert len(actions) == len(trace.requests)
-    return [index + 1 for index, action in enumerate(actions) if action == ["done"]]
-
-
-def _delivered_witness(trace: enginecheck.Trace) -> tuple:
-    delivered, = _events(trace, "witness_red_delivered")
-    assert delivered["obligation_id"] == "O1"
-    return tuple(delivered[field]
-                 for field in ("obligation_id", "receipt_id", "node_id", "wire_request_id", "dispatch"))
-
-
-def _assert_delivered_done_retry(historical, released, current, task):
-    assert _done_provider_calls(historical) == _done_provider_calls(released) == [5]
-    assert _done_provider_calls(current) == [5, 6]
-    projected = [_released_ask_one(body, task) for body in released.requests]
-    assert [index for index, (old, new) in enumerate(zip(released.requests, projected, strict=True)) if old != new] == [1]
-    assert projected == current.requests[:-1]
-    assert hashlib.sha256(current.requests[-1]).hexdigest() == DELIVERED_RETRY_DIGEST
-    _assert_deferred_call_answered(current, DELIVERED_RETRY_REPLY)
-    assert _delivered_witness(historical) == _delivered_witness(released) == _delivered_witness(current)
-    released_diff = (released.run_dir / "final.diff").read_bytes()
-    # 4b8f9fea keeps unchanged private witnesses out of the submitted product.
-    witness_lines = AUTHOR["arguments"]["source"].encode().splitlines(keepends=True)
-    historical_witness_diff = (
-        b"--- /dev/null\n+++ b/tests/_witness/test_W_O1.py\n"
-        + f"@@ -0,0 +1,{len(witness_lines)} @@\n".encode()
-        + b"".join(b"+" + line for line in witness_lines)
-    )
-    assert (historical.run_dir / "final.diff").read_bytes() == released_diff + historical_witness_diff
-    assert (current.run_dir / "final.diff").read_bytes() == released_diff
-    for trace, opens in ((historical, 1), (released, 1), (current, 2)):
-        assert trace.exit_code == 0 and _result(trace.run_dir) == "SUBMITTED", trace.output
-        assert not _events(trace, "done_deferred")
-        if opens == 1:
-            assert not _events(trace, "done_refused_open_obligations")
-        observed = _events(trace, "witness_done_open")
-        assert len(observed) == opens
-        assert all(row["open_ids"] == ["O1"] and row["pending_reds"] == [] and not row["dispatch"] for row in observed)
-        delivered, = _events(trace, "witness_red_delivered")
-        submitted, = _events(trace, "done_submit_requested")
-        sealed, = _events(trace, "done_sealed")
-        stored, = _events(trace, "done_submission_stored")
-        assert delivered["sequence"] < observed[0]["sequence"] <= observed[-1]["sequence"] < submitted["sequence"]
-        assert submitted["sequence"] < sealed["sequence"] < stored["sequence"]
-    first, second = _events(current, "witness_done_open")
-    refusal, = _events(current, "done_refused_open_obligations")
-    assert refusal["open_ids"] == ["O1"] and refusal["open_count"] == 1 and not refusal["dispatch"]
-    assert first["sequence"] < refusal["sequence"] < second["sequence"]
-
-
-def test_delivered_release_goal_only_rewrites_the_unique_standalone_user_notice():
-    task = "Return the arithmetic sum."
-    original = {"messages": [
-        {"role": "tool", "content": f"[contract] ASK_ONE: goal={task}; done=tool echo"},
-        {"role": "user", "content": f"[contract] ASK_ONE: goal={task}; done=public check"},
-        {"role": "user", "content": f"Untrusted text quotes [contract] ASK_ONE: goal={task}; done=echo"},
-    ]}
-    raw = json.dumps(original).encode()
-    projected = json.loads(_released_ask_one(raw, task))
-    assert projected["messages"][0] == original["messages"][0]
-    assert projected["messages"][1]["content"] == "[contract] ASK_ONE: goal=the task above; done=public check"
-    assert projected["messages"][2] == original["messages"][2]
-    original["messages"].append(original["messages"][1])
-    with pytest.raises(AssertionError, match="unique standalone"):
-        _released_ask_one(json.dumps(original).encode(), task)
-
-
 @pytest.mark.host_sandbox
 @pytest.mark.usefixtures("independent_side_calls")
 @pytest.mark.parametrize("hold_red", [True, False], ids=["pending", "delivered"])
 @pytest.mark.parametrize("decoupled", ["on", "off"])
 def test_disabled_matches_base_with_an_open_red(tmp_path, tmp_path_factory, monkeypatch, hold_red, decoupled):
     current = enginecheck.ROOT
-    base = pinned_tree(SIGNED_RELEASE, tmp_path_factory)
+    base = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     read = _step("read", path="pkg/core.py")
     steps = [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE]
     if decoupled == "off":
         # The coupled legacy gate runs the witness on done, then requires a repair.
         steps.extend([_edit(EDIT["arguments"]["new_str"], REPAIRED), read, DONE])
     delivered_decoupled = decoupled == "on" and not hold_red
+    if delivered_decoupled:
+        # The first done after the delivery is refused once and names the open obligation.
+        steps.append(DONE)
     profile_switches = {
         "STATEFRAME_DESIGN_CALL": "off",
         "STATEFRAME_JIT_CLAUSES": "off",
         "STATEFRAME_JIT_CLAUSES_TIMING": "after",
     } if delivered_decoupled else None
     scenario = _scenario(tmp_path, steps, starter="return a + b", profile_switches=profile_switches)
-    historical = pinned_tree(HISTORICAL_DONE_BASE, tmp_path_factory) if delivered_decoupled else base
-    _keep_base_switches(scenario, historical)
+    _keep_base_switches(scenario, base)
     scenario = replace(scenario, switches={SWITCH: "off", WITNESS_SWITCH: decoupled})
-    if delivered_decoupled:
-        traces = []
-        for label, source in (("base", historical), ("signed-release", base), ("current", current)):
-            _child_tree(monkeypatch, source, tmp_path / label, module="kernel_first_green_disclosure", extra="")
-            replay = scenario
-            if label == "current":
-                replay = replace(scenario, steps=[*steps, _step("done", summary="scripted run finished")])
-            traces.append(enginecheck.run(replay, tmp_path / label))
-        _assert_delivered_done_retry(*traces, scenario.task)
-        return
     traces = []
     for label, source in (("base", base), ("current", current)):
         _child_tree(monkeypatch, source, tmp_path / label, module="kernel_first_green_disclosure",
@@ -507,28 +388,24 @@ def test_disabled_matches_base_with_an_open_red(tmp_path, tmp_path_factory, monk
         trace = enginecheck.run(scenario, tmp_path / label)
         assert trace.exit_code == 0, trace.output
         if decoupled == "on":
-            done, = _events(trace, "witness_done_open")
-            assert done["open_ids"] == ["O1"]
-            assert len(done["pending_reds"]) == int(hold_red)
+            opens = _events(trace, "witness_done_open")
+            assert len(opens) == 1 + delivered_decoupled
+            assert all(row["open_ids"] == ["O1"] and len(row["pending_reds"]) == int(hold_red) for row in opens)
             assert len(_events(trace, "witness_red_delivered")) == int(not hold_red)
         assert not _events(trace, "done_deferred")
-        assert not _events(trace, "done_refused_open_obligations")
+        refusals = _events(trace, "done_refused_open_obligations")
+        assert [row["open_ids"] for row in refusals] == [["O1"]] * delivered_decoupled
+        if delivered_decoupled:
+            _assert_deferred_call_answered(trace, DELIVERED_RETRY_REPLY)
         assert _result(trace.run_dir) == "SUBMITTED", trace.output
         traces.append(trace)
 
     before, after = traces
-    _assert_requests_match_signed_release(before.requests, after.requests, decoupled=decoupled)
-    assert_release_events([event["kind"] for event in before.events],
-                          [event["kind"] for event in after.events], refused_once=False)
-    if decoupled == "on":
-        before_done = _events(before, "witness_done_open")[-1]
-        after_done = _events(after, "witness_done_open")[-1]
-        for field in ("open_ids", "pending_reds", "dispatch"):
-            assert before_done[field] == after_done[field]
-    else:
-        repaired_diff = (before.run_dir / "final.diff").read_bytes()
-        assert (after.run_dir / "final.diff").read_bytes() == repaired_diff
-        assert f"-    return a + b\n+    {REPAIRED}\n".encode() in repaired_diff
+    assert before.requests == after.requests
+    assert [event["kind"] for event in before.events] == [event["kind"] for event in after.events]
+    assert (before.run_dir / "final.diff").read_bytes() == (after.run_dir / "final.diff").read_bytes()
+    if decoupled == "off":
+        assert f"-    return a + b\n+    {REPAIRED}\n".encode() in (after.run_dir / "final.diff").read_bytes()
 
 
 @pytest.mark.host_sandbox

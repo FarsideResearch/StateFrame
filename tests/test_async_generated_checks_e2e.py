@@ -109,13 +109,18 @@ def test_a_check_on_wrong_code_is_shown(tmp_path, name, slot, check):
     assert {row["outcome"] for row in _results(events)} == {"product_red"}, _results(events)
     row, = summary["generated_checks"]["checks"]
     assert (row["check_id"], row["state"]) == ("O1", "failing") and "assert 5 == 1" in row["failure"]
-    assert any("[generated check, failing" in text and "assert 5 == 1" in text for text in texts)
+    # The hosted profile lists failing generated checks in its status panel and lets done submit past them.
+    panel = name == "hosted"
+    label = "[Your changes and finish status]" if panel else "[generated check, failing"
+    assert any(label in text and "assert 5 == 1" in text for text in texts)
     kinds = [event["kind"] for event in events]
     between = kinds[kinds.index("witness_executed"):kinds.index("witness_red_delivered")]
-    assert between.count("request_submitted") <= 1, "the failure is in the next request"
+    # The hosted profile first asks once whether the failing check agrees with the task.
+    assert between.count("request_submitted") <= 1 + panel, "the failure is in the next request"
     deferred = [event for event in events if event.get("kind") in {"done_deferred", "done_refused_open_obligations"}]
-    assert bool(deferred) is (check is SYNC_CHECK), deferred
-    assert (summary["engine_result"] == "SUBMITTED") is (check is ASYNC_CHECK)
+    refused = check is SYNC_CHECK and not panel
+    assert bool(deferred) is refused, deferred
+    assert (summary["engine_result"] == "SUBMITTED") is not refused
 
 
 def test_a_hanging_check_ends_at_its_time_limit_and_the_run_goes_on(tmp_path, name, slot):

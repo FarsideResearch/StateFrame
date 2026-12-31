@@ -28,7 +28,6 @@ from tools.adjacent_release import (
     SWITCH_REGISTRY,
     write_shared_profile,
 )
-from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
 from stateframe.replay_tape import first_difference
@@ -311,10 +310,8 @@ def _assert_parity(base, published, adjacent, work, **settings):
         effects[label] = _effects(work / label, repaired=repaired)
 
     _assert_request_bytes(traces["historical"], traces["historical-shared"], "0.9.9 original/shared profile")
-    projected = [expected_current_request(body, REPORT) for body in traces["published"]]
-    _assert_request_bytes(projected, traces["adjacent-unset"], "0.12.8/0.12.9 shared profile")
-    _assert_request_bytes(traces["adjacent-unset"], traces["adjacent-false"], "0.12.9 unset/explicit false")
-    _assert_request_bytes(traces["adjacent-unset"], traces["unset"], "0.12.9/0.12.10 shared profile")
+    _assert_request_bytes(traces["adjacent-unset"], traces["adjacent-false"], "previous release unset/explicit false")
+    _assert_request_bytes(traces["adjacent-unset"], traces["unset"], "previous release/current shared profile")
     _assert_request_bytes(traces["unset"], traces["false"], "0.12.10 unset/explicit false")
     assert effects["historical"] == effects["historical-shared"]
     for label in ("adjacent-unset", "adjacent-false", "unset", "false"):

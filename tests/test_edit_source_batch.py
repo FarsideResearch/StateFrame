@@ -324,7 +324,7 @@ def test_module_is_pure_and_only_tests_import_it():
     assert not imported & {"os", "sys", "io", "pathlib", "time", "subprocess"}
     assert "os.environ" not in text and "open(" not in text
     for py in ENGINE.rglob("*.py"):
-        # Consumers: the edit_source executor and the legacy_safe single-edit route.
+        # Consumers: the edit_source executor, the legacy_safe single-edit route and the main loop's task-scope check.
         if py.name not in {"kernel_edit_source_batch.py", "kernel_edit_source_tool.py",
-                           "kernel_legacy_safe_edit.py", "kernel_edit_drift.py"}:
+                           "kernel_legacy_safe_edit.py", "kernel_edit_drift.py", "react_repair.py"}:
             assert "kernel_edit_source_batch" not in py.read_text(encoding="utf-8"), py

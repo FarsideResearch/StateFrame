@@ -1319,6 +1319,8 @@ _PYTEST_FLAG_OPTIONS = {
 }
 _PYTEST_SHORT_FLAGS = frozenset("qvxslhVfd")
 _PYTEST_SHORT_VALUES = frozenset("kmcpnWor")
+# Every case the declared command collects, used when it names no target.
+_WHOLE_SELECTION = "."
 
 
 def _looks_like_pytest_target(value):
@@ -1662,6 +1664,7 @@ class VisibleCases:
         self.undelivered = set()  # files outside the change that the last evaluation read
         self.told = set()
         self.retry_sources = None
+        self.implicit_selection = False
 
     def _binding(self, runtime):
         from kernel_done_is_submit_authority import artifact_digest
@@ -1754,8 +1757,10 @@ class VisibleCases:
             discovery[path] = raw
         targets = [s for s in self.designated if not any(
             s != parent and _case_matches(s, parent) for parent in self.designated)]
+        # Without a target the command's own arguments and configuration choose the cases.
         nodes, _, _, fixtures, accesses = run_visible_pytest(
-            self.root, manifest, targets, collect=True, overlays=discovery,
+            self.root, manifest, () if getattr(self, "implicit_selection", False) else targets,
+            collect=True, overlays=discovery,
             pytest_args=self.pytest_args, collection_args=_pytest_selection_options(self.selection_args),
             **integrity)
         for selector in self.designated:
@@ -1957,6 +1962,7 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
     else:
         selection_error = str(row.get("visible_selection_error") or "")
     collection_inputs = set()
+    implicit_selection = False
     if selection_args is not None:
         try:
             inventory, _, _, _, inventory_accesses = run_visible_pytest(
@@ -1975,7 +1981,11 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
             designated.update(declared_targets)
             selectors = sorted(set(selectors) | designated)
         elif not selectors:
-            selectors = ["declared pytest selection"]
+            # Collection failed before any case was known. Collect the declared selection
+            # again once the code imports, instead of refusing every later done.
+            designated.add(_WHOLE_SELECTION)
+            selectors = [_WHOLE_SELECTION]
+            implicit_selection = True
     if not selectors:
         return
     nodes = list(selectors)
@@ -1987,7 +1997,7 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
         manifest = _visible_manifest(root)
         hashes = _hashes(manifest)
         collected, _, _, fixtures, collection_accesses = run_visible_pytest(
-            root, manifest, selectors, collect=True, pytest_args=pytest_args,
+            root, manifest, () if implicit_selection else selectors, collect=True, pytest_args=pytest_args,
             collection_args=_pytest_selection_options(selection_args))
         collection_inputs.update(_collection_input_paths(collection_accesses))
         ordinary_nodes = {n for n in collected if any(_case_matches(n, s) for s in designated)}
@@ -2014,11 +2024,13 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
     except (OSError, ValueError) as error:
         if not (designated or api_nodes or selection_error):
             return  # No executable public API witness or designated obligation.
-        nodes = sorted(set(designated) | api_nodes) or ["declared pytest selection"]
+        nodes = sorted(set(designated) | api_nodes) or [_WHOLE_SELECTION]
         reason = _stable_visible_detail(error, root)
         if designated and hashes:
             target_paths = {s.partition("::")[0] for s in designated}
-            public_paths = set(original_test_paths) | target_paths
+            # A custom python_files pattern gives test files any name, so take the runner's own lists too.
+            public_paths = (set(original_test_paths) | target_paths | set(row.get("test_file_paths") or ())
+                            | set(row.get("original_test_hashes") or ()))
             if isinstance(row.get("public_tests"), dict):
                 public_paths.update(row["public_tests"])
             try:
@@ -2052,6 +2064,7 @@ def pin_visible_cases(runtime, root, row, *, original_test_paths=()):
                         fixture_map, pytest_args,
                         selection_args, case_inputs, product_paths)
     gate.retry_sources = retry_sources
+    gate.implicit_selection = implicit_selection
     runtime._visible_cases = gate
     journal = getattr(runtime, "journal", None)
     if journal is not None:

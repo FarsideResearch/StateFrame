@@ -6,9 +6,12 @@ to the solver, steered its edits and deferred finishing. This module asks one
 bounded side call, at authoring time and before the check is ever written,
 executed, shown or counted, whether the check contradicts the documents.
 
-Inputs are only the spec text the author received (task message plus the
-referenced documents) and the check's own code. Never product code, test
-results, the solver's words, the journal or anything hidden.
+At authoring time the inputs are only the spec text the author received (task
+message plus the referenced documents) and the check's own code. With
+``STATEFRAME_CHECK_VALIDATOR_TIMING=first_failure`` (kernel_red_review) a check is
+reviewed when it first fails instead, and the call also gets that failure and the
+product source from before the task. Never the solver's current code or words, the
+journal or anything hidden.
 
 INVARIANT. The validator can only remove a host-written check. It never marks
 anything passed, never accepts or refuses a finish, never ends a run, never
@@ -56,6 +59,8 @@ _LOGGER = logging.getLogger(__name__)
 SWITCH = "STATEFRAME_CHECK_VALIDATOR"
 MAX_TOKENS_ENV = "STATEFRAME_CHECK_VALIDATOR_MAX_TOKENS"
 MAX_CALLS_ENV = "STATEFRAME_CHECK_VALIDATOR_MAX_CALLS"
+TIMING_ENV = "STATEFRAME_CHECK_VALIDATOR_TIMING"
+TIMINGS = ("authoring", "first_failure")
 DEFAULT_MAX_TOKENS = 8000
 DEFAULT_MAX_CALLS = 40
 TOOL_NAME = "check_consistency_verdict"
@@ -88,6 +93,12 @@ _INSTRUCTIONS = (
     "compute it and ask you once more. Fact kinds: weekday (date), date_add_days (date, days), days_between "
     "(start, end), arithmetic (expression). Write dates as YYYY-MM-DD."
 )
+_ORIGINAL_HEADER = "=== Original source before the task (existing behaviour, not the submitted solution) ==="
+_FAILURE_NOTE = (
+    "\n\nMEASURED RESULT:\nThe host ran this test against one candidate implementation and it failed: {observation}\n"
+    "The candidate may be right or wrong, so the failure alone proves nothing. Before you answer, work out the exact "
+    "value a correct implementation would produce for this setup, step by step, and compare it with the asserted value."
+)
 _FACTS_HEADER = "HOST-COMPUTED FACTS (exact; use them and do not ask for more):"
 
 
@@ -98,6 +109,12 @@ def _flag(name: str) -> bool:
 def enabled() -> bool:
     """The hosted profile enables this explicitly. An unset switch stays inert."""
     return _flag(SWITCH)
+
+
+def timing() -> str:
+    """When checks are reviewed: before they are written (default) or at their first failure."""
+    raw = os.environ.get(TIMING_ENV, TIMINGS[0]).strip().lower()
+    return raw if raw in TIMINGS else TIMINGS[0]
 
 
 def _bounded_int(name: str, default: int, low: int, high: int) -> int:
@@ -178,6 +195,17 @@ def verdict_tool() -> dict[str, object]:
             },
         },
     }
+
+
+@dataclass(frozen=True)
+class Failure:
+    """What a review at the first failure adds: the result and the source from before the task."""
+
+    observation: str
+    original_source: str = ""
+
+    def documents(self, spec_text: str) -> str:
+        return f"{spec_text}\n\n{_ORIGINAL_HEADER}\n{self.original_source}" if self.original_source else spec_text
 
 
 def build_prompt(spec_text: str, check_code: str, facts: Sequence[str] = ()) -> str:
@@ -458,8 +486,10 @@ class CheckValidator:
 
     def review(
         self, obligation_id: str, check_code: str, *, attempt: str = "original", reserved_calls: int = 0,
+        failure: Failure | None = None,
     ) -> Review:
         """Decide whether one host-written check is retired. Default and every doubt: live."""
+        documents = failure.documents(self.spec_text) if failure is not None else self.spec_text
         if type(reserved_calls) is not int or reserved_calls < 0:
             raise ValueError("reserved_calls must be a non-negative integer")
         check_sha = _sha256(check_code)
@@ -489,7 +519,7 @@ class CheckValidator:
             self._journal(VERDICT_EVENT, **base, outcome=review.outcome, cached=True, **self._cost_fields())
             return review
 
-        review, answered, extra = self._evaluate(check_code, reserved_calls=reserved_calls)
+        review, answered, extra = self._evaluate(check_code, documents, failure, reserved_calls=reserved_calls)
         self._journal(VERDICT_EVENT, **base, cached=False, outcome=review.outcome, **extra, **self._cost_fields())
         if answered and isinstance(cache, MutableMapping):
             # Only final answers are cached. A failed fact follow-up may be retried later.
@@ -507,8 +537,10 @@ class CheckValidator:
                           reason=_clip(review.reason, _JOURNAL_REASON_CHARS))
         return review
 
-    def _evaluate(self, check_code: str, *, reserved_calls: int = 0) -> tuple[Review, bool, dict[str, object]]:
-        prompt = build_prompt(self.spec_text, check_code)
+    def _evaluate(self, check_code: str, documents: str, failure: Failure | None, *, reserved_calls: int = 0
+                  ) -> tuple[Review, bool, dict[str, object]]:
+        note = _FAILURE_NOTE.format(observation=failure.observation) if failure is not None else ""
+        prompt = build_prompt(documents, check_code) + note
         answer, outcome, meter = self._ask(prompt, reserved_calls=reserved_calls)
         extra: dict[str, object] = {"calls": [meter]}
         if answer is None:
@@ -519,7 +551,7 @@ class CheckValidator:
             if not facts or any(_facts.NOT_AVAILABLE in fact for fact in facts):
                 return Review(retire=False, outcome="facts_unavailable"), False, extra
             second, second_outcome, second_meter = self._ask(
-                build_prompt(self.spec_text, check_code, facts), reserved_calls=reserved_calls)
+                build_prompt(documents, check_code, facts) + note, reserved_calls=reserved_calls)
             extra["calls"].append(second_meter)
             if second is None:
                 return Review(retire=False, outcome=f"facts_{second_outcome}"), False, extra
@@ -536,6 +568,7 @@ class CheckValidator:
             return Review(retire=False, outcome=str(answer.verdict)), True, extra
         if answer.facts_needed:
             return Review(retire=False, outcome="facts_unresolved"), False, extra
+        # The earlier source is context only: it may hold the very bug the task asks to fix.
         if not _proof(answer.document_sentence, answer.check_line, self.spec_text, check_code):
             return Review(retire=False, outcome="unanchored"), True, extra
         return Review(retire=True, outcome="retired", document_sentence=answer.document_sentence,
@@ -596,6 +629,7 @@ __all__ = [
     "LIVE",
     "TOOL_NAME",
     "CheckValidator",
+    "Failure",
     "Review",
     "Settings",
     "anchored",
@@ -606,5 +640,6 @@ __all__ = [
     "parse_answer",
     "record_structural_fault",
     "settings",
+    "timing",
     "verdict_tool",
 ]

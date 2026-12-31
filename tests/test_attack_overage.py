@@ -396,6 +396,8 @@ def test_kill_resume_resends_the_estimate_overage_wire_byte_for_byte(tmp_path):
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Fix apply_discount in shop/pricing.py. Keep two-decimal rounding and pass tests/test_pricing.py.",
         "--model", "scripted", "--test-python", sys.executable,
+        # The hosted default needs a larger server slot than the scripted endpoint offers.
+        "--profile", "r2hc3",
         "--run-dir", str(run), "--max-turns", "6", "--no-run-env", *common,
     ]
     try:

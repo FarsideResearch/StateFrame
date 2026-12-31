@@ -139,6 +139,9 @@ def _sockets(monkeypatch, *, succeed=False, error=OSError("first address refused
                     raise error
                 raise OSError("second address refused")
 
+        def getpeername(self):
+            return attempts[-1][1]
+
         def close(self):
             closed.append(self.family)
 

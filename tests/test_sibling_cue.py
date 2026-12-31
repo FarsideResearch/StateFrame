@@ -720,11 +720,11 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
     import subprocess
     import sys
 
-    from tools.front_door_notice import expected_current_request
+    from tools.adjacent_release import ADJACENT_RELEASE
     from tools.pinned_tree import pinned_tree
 
     historical = pinned_tree("6e3b096cf3059f759138a88f7fdf46acd3d75baa", tmp_path_factory)
-    published = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
+    published = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     current = Path(__file__).resolve().parents[1]
     relative_profile = Path("src/stateframe/profiles/r2hc3.json")
     relative_registry = Path("src/stateframe/engine/switch-registry.json")
@@ -807,7 +807,7 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
 
     # Every tree here ships the same wire-switch defaults, so no call overrides them.
     # Historical feature absence and current default-off are separate full-wire
-    # controls. Between releases the only expected change is the task notice.
+    # controls. Against the previous release no byte may change.
     published_off, published_edit = capture(published, "published-off", explicit_off=True,
         stable_tool_head=None, final_cache_layout=None)
     current_off, current_edit = capture(current, "current-off", explicit_off=True,
@@ -821,5 +821,5 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
 
     assert historical_absent == historical_off
     assert current_absent == current_off
-    assert current_off == [expected_current_request(body, task) for body in published_off]
+    assert current_off == published_off
     assert historical_edit == historical_absent_edit == published_edit == current_edit == current_absent_edit

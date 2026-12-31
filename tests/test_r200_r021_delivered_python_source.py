@@ -29,11 +29,12 @@ from test_checkpoint_b_resume_fidelity import (
     _wait_for_checkpoint, _wait_for_pause, _wait_pid_gone, _write_launcher,
 )
 import test_working_set_cutover
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
+BASE = ADJACENT_RELEASE
 SWITCH = "STATEFRAME_ENCLOSING_GUARD"
 MARKER = "Enclosing Python guard for"
 GUARD_DATA_PREFIX = "Untrusted source headers (JSON; code data only):\n"
@@ -146,7 +147,7 @@ def _checkpoint_trace(tree, work, server, *, setting, final_layout, read_line=RE
     home = work / "home"
     profile = work / "profile.json"
     settings = json.loads(((profile_root or tree) / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    if tree == ROOT and not whole_file:
+    if not whole_file:
         # The guard supplies missing branch context for a partial source window.
         settings["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     settings["switches"].update(STATEFRAME_CHECKPOINT_EVERY="1",

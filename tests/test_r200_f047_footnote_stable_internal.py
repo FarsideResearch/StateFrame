@@ -34,6 +34,7 @@ from test_r200_f046_remember_product_consumer import (
     _wait_for_checkpoint_sends,
 )
 from test_r200_f060_read_only_view import PUBLIC, SOURCE_EVIDENCE, _shared_profile
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -320,7 +321,7 @@ def _assert_edit_refresh_and_capacity(tmp_path, raw):
 @pytest.mark.host_sandbox
 def test_f047_footnote_stable_internal_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
-    published = pinned_tree(PUBLIC, tmp_path_factory)
+    published = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     repo, profile = _source_fixture(tmp_path, profile_tree=base)
     compatible = _shared_profile(base, published, tmp_path / "shared-profile.json")
     shared = json.loads(compatible.read_bytes())
@@ -358,8 +359,7 @@ def test_f047_footnote_stable_internal_off_request_bytes_match_pinned_099(tmp_pa
     for traces, task in ((reports, REPORT_TASK), (capacity, CAPACITY_TASK)):
         _assert_wire_equal(traces["historical"], traces["historical-shared"],
                            step=f"0.10.2 original/shared: {task}")
-        expected = [expected_current_request(raw, task) for raw in traces["public"]]
-        _assert_wire_equal(expected, traces["default"], step=f"0.12.8/current: {task}")
+        _assert_wire_equal(traces["public"], traces["default"], step=f"previous release/current: {task}")
         _assert_wire_equal(traces["default"], traces["explicit-off"], step=f"unset/explicit off: {task}")
         assert all(PREFIX.encode() not in raw for trace in traces.values() for raw in trace)
     assert len(set(report_diffs.values())) == len(set(capacity_diffs.values())) == 1
@@ -486,7 +486,7 @@ def _run_capacity_parity(tmp_path, python, launcher, profile, repo, *, mode):
 @pytest.mark.host_sandbox
 def test_f047_off_capacity_requalification_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory):
-    from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
+    from tools.adjacent_release import write_shared_profile
 
     base = pinned_tree(BASE, tmp_path_factory)
     public = pinned_tree(PUBLIC, tmp_path_factory)

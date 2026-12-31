@@ -17,12 +17,11 @@ from engine_run import run_monitored
 from probes import react_repair
 from stateframe.scripted_endpoint import Script, make_handler
 from test_jit_wire_delivery_e2e import scripted_http_server
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.compare_no_mcp_requests import write_launcher
 from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[1]
-# PIN RULE: move this pin to the latest release at each release cut (it must stay reachable from a ref).
-RELEASE_PIN = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8
 TASK = """Fix pkg/store.py so that committing a batch records and returns 1.
 1. The entries mapping must always retain the saved value.
 2. On restart, commit batch must resume at the same checkpoint.
@@ -270,7 +269,7 @@ def _prepare_live(capture, runtime, body, **kwargs):
 def pre_stitch_source(tmp_path_factory):
     with pytest.MonkeyPatch.context() as env:
         env.setenv("PINNED_TREE_REQUIRED", "1")
-        return pinned_tree(RELEASE_PIN, tmp_path_factory) / "src"
+        return pinned_tree(ADJACENT_RELEASE, tmp_path_factory) / "src"
 
 
 def _archive_capture(tmp_path, label):
@@ -319,7 +318,7 @@ def _assert_micrograph_off_parity(tmp_path, monkeypatch, pre_stitch_source, pack
     # The released tree has every switch in `common` and already says the public check passes, so it
     # runs with the identical settings and no wire rewriting is needed.
     baseline, _ = _drive(tmp_path, repo, common, monkeypatch, package_root=pre_stitch_source)
-    _assert_same_wire(baseline, candidate, f"release {RELEASE_PIN[:8]}", "current with historical switches")
+    _assert_same_wire(baseline, candidate, f"release {ADJACENT_RELEASE[:8]}", "current with historical switches")
 
 
 def test_micrograph_off_is_byte_identical_to_defaults(tmp_path, monkeypatch, pre_stitch_source):

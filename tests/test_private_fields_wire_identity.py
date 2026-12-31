@@ -47,6 +47,8 @@ from tests import test_allocation_replay_corpus as corpus
 SELECTOR = "tests/test_private_fields_wire_identity.py"
 BINDING = {"product_revision": "sha256:stable-product"}
 _ABSENT = object()
+# The recorded run shows its first check receipt to the model in the fifth request.
+_STRUCTURAL_SENDS = 5
 
 
 def _structural_bootstrap(identity: str, *, planted: bool) -> str:
@@ -69,23 +71,15 @@ def _structural_bootstrap(identity: str, *, planted: bool) -> str:
 def _structural_request_bodies(run_dir: Path) -> tuple[bytes, ...]:
     wire_dir = run_dir / "wire"
     paths = sorted(wire_dir.glob("*.request.json"))
-    assert len(paths) == 3, f"expected three provider sends, found {len(paths)}"
+    assert len(paths) == _STRUCTURAL_SENDS, f"expected {_STRUCTURAL_SENDS} provider sends, found {len(paths)}"
     return tuple(path.read_bytes() for path in paths)
 
 
 def _structural_environment_revision(run_dir: Path, expected: str) -> str:
-    def values(value: object):
-        if isinstance(value, dict):
-            for key, item in value.items():
-                if key == "environment_revision" and isinstance(item, str):
-                    yield item
-                yield from values(item)
-        elif isinstance(value, list):
-            for item in value:
-                yield from values(item)
-
-    revisions = set(values(measurement_events(run_dir)))
-    assert expected in revisions, f"bound revision absent from journal: {revisions}"
+    # The run binds its workspace to the environment. The journal no longer repeats that binding.
+    paths = list(run_dir.glob("worker/continuation-workspaces/*/initialized.json"))
+    revisions = {json.loads(path.read_bytes())["binding"]["environment_revision"] for path in paths}
+    assert revisions == {expected}, f"bound revision absent from the workspace record: {revisions}"
     return expected
 
 
@@ -147,12 +141,12 @@ def test_structural_host_environment_identity_never_reaches_model(
         capture_dir.mkdir()
         outcome = corpus._run_case(
             capture_dir, "clean-meter-22file-r1",
-            stop_after_provider_requests=3,
+            stop_after_provider_requests=_STRUCTURAL_SENDS,
             extra_bootstrap=_structural_bootstrap(identity, planted=planted),
         )
         run_dir = capture_dir / "run"
-        assert outcome.endpoint_requests == 3, outcome.evidence[-4000:]
-        assert (run_dir / "capture-limit-reached").read_text(encoding="ascii") == "3"
+        assert outcome.endpoint_requests == _STRUCTURAL_SENDS, outcome.evidence[-4000:]
+        assert (run_dir / "capture-limit-reached").read_text(encoding="ascii") == str(_STRUCTURAL_SENDS)
         bodies = _structural_request_bodies(run_dir)
         revision = _structural_environment_revision(run_dir, identity)
         return (bodies, revision, _structural_intention_ids(run_dir),

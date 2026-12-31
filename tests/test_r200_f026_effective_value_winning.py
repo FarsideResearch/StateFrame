@@ -26,8 +26,8 @@ from fixtures.process_signals import (
     signal_run_verified,
 )
 from test_r200_f038_committing_architecture_plan import _assert_wire_equal
-from test_r200_f060_read_only_view import PROFILE, PUBLIC, _shared_profile
-from tools.front_door_notice import expected_current_request
+from test_r200_f060_read_only_view import PROFILE, _shared_profile
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 from stateframe import runner
@@ -468,7 +468,7 @@ def test_f026_effective_value_winning_off_request_bytes_match_public_predecessor
     assert implicit == baseline
     assert explicit == baseline
     if allocator == "on":
-        published = pinned_tree(PUBLIC, tmp_path_factory)
+        published = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
         shared = _shared_profile(reference, published, tmp_path / "shared-profile.json")
         traces, diffs = {}, {}
         # Public 0.10.9 drops generated-artifact recall from its dynamic green
@@ -493,8 +493,7 @@ def test_f026_effective_value_winning_off_request_bytes_match_public_predecessor
         for index, phase in enumerate(("interrupted", "stored")):
             _assert_wire_equal(traces["historical"][index], traces["historical-shared"][index],
                                step=f"0.10.9 original/shared {phase}")
-            expected = [expected_current_request(raw, TASK) for raw in traces["public"][index]]
-            _assert_wire_equal(expected, traces["current"][index], step=f"0.12.8/current {phase}")
+            _assert_wire_equal(traces["public"][index], traces["current"][index], step=f"previous release/current {phase}")
         assert len(set(diffs.values())) == 1
 
 
@@ -521,7 +520,7 @@ def test_f026_current_profile_keeps_default_and_explicit_off_identical_through_r
         tmp_path, tmp_path_factory, target, historical_pressure):
     if historical_pressure:
         reference = pinned_tree(PIN, tmp_path_factory)
-        published = pinned_tree(PUBLIC, tmp_path_factory)
+        published = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
         profile = _shared_profile(reference, published, tmp_path / "shared-profile.json")
         released = _off_resume_trace(
             tmp_path, published, target, tmp_path / "public" / "run", profile,
@@ -553,8 +552,7 @@ def test_f026_current_profile_keeps_default_and_explicit_off_identical_through_r
             assert all(event["status"] == "READY" and event["request_bytes"] <= event["max_request_bytes"]
                        for event in checked)
             for old, new in zip(released, trace, strict=True):
-                expected = [expected_current_request(raw, TASK) for raw in old]
-                _assert_wire_equal(expected, new, step="0.12.8/current historical pressure")
+                _assert_wire_equal(old, new, step="previous release/current historical pressure")
             assert (run / "final.diff").read_bytes() == (
                 tmp_path / "public" / "run" / "final.diff").read_bytes()
         traces.append(trace)

@@ -275,6 +275,15 @@ def test_sentinel():
                     "tests", kind, argv, output, passed=True, declared=True),
                     ("command", None, False))
 
+    def test_cargo_counts_every_target_not_only_the_last(self):
+        # cargo prints one result for each target; the last one is often an empty documentation run.
+        empty = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        one = empty.replace("0 passed", "1 passed")
+        for output, expected in ((one + empty, ("tests", "verified by tests", True)), (empty + empty, ("command", None, False))):
+            with self.subTest(output=output):
+                self.assertEqual(verification_evidence_for_tests(
+                    "tests", "generic", ("cargo", "test"), output, passed=True, declared=True), expected)
+
     def test_only_terminal_runner_summary_can_certify(self):
         cases = (
             ("pytest", ("python", "-m", "pytest", "-s", "-q"),
@@ -289,9 +298,6 @@ def test_sentinel():
              "Tests: 1 passed, 1 total\nTests: 1 skipped, 1 total\nTime: 0.2 s\n"),
             ("generic", ("vitest", "run"),
              "Tests 1 passed (1)\nTests 1 skipped (1)\nDuration 0.2s\n"),
-            ("generic", ("cargo", "test"),
-             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
-             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"),
             ("generic", ("go", "test", "-v", "./..."),
              "--- PASS: TestValue (0.00s)\n? example/pkg [no test files]\n"),
         )

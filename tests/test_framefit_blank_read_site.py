@@ -18,6 +18,7 @@ from kernel_stateframe_action_ledger import (
     _read_current_open_site,
     build_action_context,
 )
+from tools.adjacent_release import ADJACENT_RELEASE
 
 
 def _source_with_clipped_blank_lines() -> str:
@@ -218,7 +219,7 @@ def test_random_read_shapes_and_ranges_do_not_escape_site_errors(tmp_path):
 
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-BASE = "7540148c9c7b58cd76dfec3b004dc3763451a3d3"
+BASE = ADJACENT_RELEASE
 
 
 def _isolate_profile_environment(monkeypatch, tmp_path: Path) -> None:
@@ -257,8 +258,6 @@ def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, 
     profile_args = []
     if context_mode is not None:
         profile_data = json.loads(((profile_root or checkout) / "src/stateframe/profiles/r2hc3.json").read_text())
-        if profile_root is not None and checkout == CHECKOUT:
-            profile_data["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
         profile_data["switches"]["STATEFRAME_FRAMEFIT5_ACTION_CONTEXT"] = context_mode
         profile = tmp_path / "profile.json"
         profile.write_text(json.dumps(profile_data))

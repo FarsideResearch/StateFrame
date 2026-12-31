@@ -223,6 +223,8 @@ The hosted profile limits when ordinary witness files start on each revision. It
 
 When a generated check fails, the hosted profile can show the failing line, the check source and the result together. It selects one check the reviewer found consistent and keeps it in view across requests while it still fails. The reviewer can miss mistakes, so compare a failure with the original requirement before changing the implementation. At the end, the run summary lists generated checks that still fail or were not run on the delivered files.
 
+With the hosted profile, a failing generated check no longer keeps a run from finishing. Once your project's checks pass, the model sees every failing generated check with its result and can then finish. A `done` while your project's checks fail is refused at first. If the model repeats it, the run can end, and it is reported as failed. See [changes and finish status](docs/guide/running.md#common-flags), or set `finish_panel = false` under `[checks]` to turn this off.
+
 When a reply includes both a structured list of requirements and an explanation, StateFrame uses the list to plan these checks.
 
 The host also tracks the evidence behind its requirement assessments. If a source edit makes cited evidence stale, the host reopens the affected requirement and can record the next check.

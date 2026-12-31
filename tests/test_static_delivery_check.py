@@ -17,6 +17,7 @@ from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
 from engine_run import EngineRunTimeout, run_monitored
 from stateframe.scripted_endpoint import Script, serve
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 import kernel_final_delivery_import as final_delivery
 import kernel_static_delivery_check as static_check
@@ -928,8 +929,7 @@ def test_fourth_done_submits_with_static_report(tmp_path: Path) -> None:
 
 def test_static_off_matches_base_requests_and_submission(tmp_path: Path,
                                                          tmp_path_factory) -> None:
-    # Pre-feature engine on this branch (hero-push base); 6b795422 is on a divergent line.
-    base = pinned_tree("46467d2f", tmp_path_factory)
+    base = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     current_repo = tmp_path / "current-repo"
     base_repo = tmp_path / "base-repo"
     _single_method_repo(current_repo)

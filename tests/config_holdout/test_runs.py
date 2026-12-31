@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from _journal import measurement_events
 from fixtures.process_signals import signal_run_owned
+from tools.adjacent_release import ADJACENT_RELEASE
 
 from .conftest import ROOT, SLOT_TOKENS, TASK, one_error, successful, write_config
 from .test_reference import guide_rows
@@ -36,6 +37,11 @@ def pre_config_source(tmp_path_factory):
 @pytest.fixture(scope="module")
 def immediate_parent_source(tmp_path_factory):
     return released_source(tmp_path_factory, "f3bed91130b356e679cfb74bbbd2fe5709b9e9ff")
+
+
+@pytest.fixture(scope="module")
+def adjacent_release_source(tmp_path_factory):
+    return released_source(tmp_path_factory, ADJACENT_RELEASE)
 
 
 def released_source(tmp_path_factory, revision):
@@ -246,6 +252,23 @@ def snapshot_run(consumer, wire, run_dir, source):
     }
 
 
+# The settings that this release adds to the hosted profile. Update with each release; empty when it adds none.
+ADDED_SETTINGS = {"STATEFRAME_CHECK_VALIDATOR_TIMING", "STATEFRAME_FINISH_PANEL", "STATEFRAME_RECENT_COMMANDS"}
+
+
+def without_added_settings(current, prior):
+    """Both captures without the settings that this release adds. Any other new, missing or changed setting still differs."""
+    added = current["profile switches"].keys() - prior["profile switches"].keys()
+    assert added == ADDED_SETTINGS
+    captures = []
+    for capture in (current, prior):
+        profile = json.loads(capture["profile bytes"])
+        profile["switches"] = {key: value for key, value in profile["switches"].items() if key not in added}
+        switches = {key: value for key, value in capture["profile switches"].items() if key not in added}
+        captures.append({**capture, "profile bytes": profile, "profile switches": switches})
+    return captures
+
+
 def documented_defaults():
     by_section = {}
     for section, key, _, value, audience in guide_rows():
@@ -259,7 +282,7 @@ def documented_defaults():
 
 
 def test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults(
-    consumer, model, tmp_path, immediate_parent_source
+    consumer, model, tmp_path, adjacent_release_source
 ):
     explicit_empty = write_config(tmp_path / "empty.toml", b"")
     defaults = documented_defaults()
@@ -269,7 +292,7 @@ def test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaul
     scenarios = {
         "no-file": (ROOT / "src", ()),
         "empty": (ROOT / "src", ("--config", explicit_empty)),
-        "prior-release": (immediate_parent_source, ()),
+        "prior-release": (adjacent_release_source, ()),
         "documented": (ROOT / "src", ("--config", documented)),
     }
     artifacts = {}
@@ -299,12 +322,11 @@ def test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaul
     # Explicit defaults can re-encode switches, such as checkpoint "on" as
     # "save". Compare their recorded effective settings and raw profile bytes.
     del artifacts["documented"]["profile switches"]
-    mismatches = {}
     for name, run in artifacts.items():
-        changed = [kind for kind, value in run.items() if value != baseline[kind]]
-        if changed:
-            mismatches[name] = changed
-    assert not mismatches, mismatches
+        reference, compared = without_added_settings(baseline, run) if name == "prior-release" else (baseline, run)
+        for kind, value in compared.items():
+            # Compare the values themselves so a failure shows the differing bytes.
+            assert value == reference[kind], f"{name}: {kind}"
 
 
 @pytest.mark.parametrize(("env_value", "expected", "origin"), [
@@ -332,19 +354,21 @@ def test_frame_selection_ceiling_reaches_the_runner_and_engine(consumer, model, 
     assert budgets == {expected}
 
 
-def test_legacy_ambient_frame_ceiling_remains_file_free(consumer, model, tmp_path, immediate_parent_source):
+def test_legacy_ambient_frame_ceiling_remains_file_free(consumer, model, tmp_path, adjacent_release_source):
     run_dir = tmp_path / "run"
     env = {"STATEFRAME_CEILING": "20000"}
     captures = []
-    for name, source in [("parent", immediate_parent_source), ("current", ROOT / "src")]:
+    for name, source in [("parent", adjacent_release_source), ("current", ROOT / "src")]:
         model.requests.clear()
         args = consumer.run_args(run_dir, model.url, "--shell", "off")
         result = consumer.cli(*(arg for arg in args if arg not in {"--quiet", "--json"}), env=env, source=source)
-        assert "prompt budget: 20,000 tokens; 65,536-token server slot" in successful(result)
+        assert f"prompt budget: 20,000 tokens; {SLOT_TOKENS:,}-token server slot required" in successful(result)
         assert "configuration" not in read_record(run_dir)
         captures.append(snapshot_run(consumer, tuple(model.requests), run_dir, source))
         run_dir.rename(tmp_path / name)
-    assert captures[0] == captures[1]
+    prior, current = captures
+    current, prior = without_added_settings(current, prior)
+    assert prior == current
 
 
 def recorded_fingerprints(run_dir):

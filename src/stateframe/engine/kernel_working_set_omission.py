@@ -207,22 +207,57 @@ def _compact_owned_tail(row, *, include_focus=True):
                 # left requests at a third of the ceiling without the one failing check.
                 or (keep_focus and _is_focus_block(chunk))):
             facts.append(chunk)
+        elif _is_finish_panel(chunk):
+            facts.append(_brief_panel(chunk))
     return {**row, "content": _volatile_tail_content(None, facts, green)}
 
 
 def _focused_red_enabled():
+    """Whether the tail can carry a block of failing checks that a size cut has to keep."""
+    from kernel_finish_panel import enabled as finish_panel_enabled
     from kernel_focused_red import enabled
+
+    return enabled() or finish_panel_enabled()
+
+
+def _finish_panel_enabled():
+    from kernel_finish_panel import enabled
 
     return enabled()
 
 
 def _is_focus_block(chunk):
-    from kernel_focused_red import is_block
+    from kernel_focused_red import enabled, is_block
 
-    return is_block(chunk)
+    return (enabled() and is_block(chunk)) or _is_finish_panel(chunk)
 
 
-def _minimal_owned_tail(row, done_dispatch_outcome):
+def _is_finish_panel(chunk):
+    from kernel_finish_panel import FOOTER, HEADER
+
+    # A note about waiting checks can follow the panel's last line inside the same chunk.
+    return _finish_panel_enabled() and chunk.startswith(HEADER + "\n") and "\n" + FOOTER in chunk
+
+
+def _brief_panel(chunk):
+    from kernel_finish_panel import brief
+
+    return brief(chunk)
+
+
+def _without_recent_commands(row):
+    """The tail row without its earlier command results, which are the first thing to give up."""
+    from kernel_recent_commands import FOOTER, HEADER
+
+    content = row.get("content")
+    if not isinstance(content, str) or HEADER + "\n" not in content:
+        return row
+    head, _, rest = content.partition(HEADER + "\n")
+    _, closed, after = rest.partition("\n" + FOOTER)
+    return {**row, "content": head.rstrip("\n") + "\n\n" + after.lstrip("\n")} if closed else row
+
+
+def _minimal_owned_tail(row, done_dispatch_outcome, *, include_panel=True):
     from kernel_spec_done import GATED_DISPATCH_OUTCOMES
     from kernel_stable_tool_head import menu_availability_tail_enabled
     from kernel_stateframe_framefit5 import (
@@ -250,6 +285,8 @@ def _minimal_owned_tail(row, done_dispatch_outcome):
                 required.extend(line for line in content.strip("\n").split("\n\n")
                                 if line.startswith(prefix)
                                 and line[len(prefix):] in GATED_DISPATCH_OUTCOMES)
+    if include_panel and isinstance(content := row.get("content"), str):
+        required.extend(_brief_panel(chunk) for chunk in content.split("\n\n") if _is_finish_panel(chunk))
     return {**row, "content": _volatile_tail_content(None, required, 0)}
 
 
@@ -566,6 +603,13 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                 if isinstance(content, str) and isolated_pin in content:
                     rows[index] = {**row, "content": content.replace(isolated_pin, "\n\n", 1)}
             prepared = render()
+    if prepared is None:
+        for index in sorted(tail - {frame_index}):
+            if (shorter := _without_recent_commands(rows[index])) is not rows[index]:
+                rows[index] = shorter
+                prepared = render()
+                if prepared is not None:
+                    break
     # Page the long task before sacrificing working truth or the newest user turn.
     if prepared is None and not keep_task and task_index is not None and frame_index is not None:
         from kernel_guaranteed_floor import _with_task_page
@@ -606,6 +650,13 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         compact = compact_menu_snapshot(snapshot)
         fixed["tools"] = json.loads(compact.fixed_body).get("tools", [])
         prepared = render()
+    if prepared is None and _finish_panel_enabled():
+        # The panel can be large. Its short form leaves room for the newest call and its result.
+        for index in sorted(tail - {frame_index}):
+            rows[index] = _compact_owned_tail(rows[index], include_focus=False)
+            prepared = render()
+            if prepared is not None:
+                break
     if prepared is None:
         # Keep call IDs and arguments paired with their replies. Trim the
         # text of the oldest remaining exchange rows before the latest.
@@ -650,10 +701,15 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             prepared = render()
     if prepared is None and required:
         if tail - {frame_index}:
-            for index in tail - {frame_index}:
-                rows[index] = _minimal_owned_tail(rows[index], done_dispatch_outcome)
+            fuller = {index: rows[index] for index in tail - {frame_index}}
+            for index, row in fuller.items():
+                rows[index] = _minimal_owned_tail(row, done_dispatch_outcome)
             base = replace(base, omitted_wire_facts=True)
             prepared = render()
+            if prepared is None and _finish_panel_enabled():
+                for index, row in fuller.items():
+                    rows[index] = _minimal_owned_tail(row, done_dispatch_outcome, include_panel=False)
+                prepared = render()
         if prepared is None:
             for index in suffix_indexes:
                 rows.pop(index, None)
@@ -934,6 +990,21 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         if restored is None:
             for index in exchange_indexes:
                 rows.pop(index)
+        else:
+            prepared = restored
+
+    # Fitting a large reply can shorten the panel and then end with room to spare. Use it for the whole panel.
+    for index in sorted(tail - {frame_index}) if _finish_panel_enabled() else ():
+        whole = _compact_owned_tail(messages[index])
+        if index not in rows or rows[index] == messages[index] or whole["content"] == rows[index]["content"]:
+            continue
+        if not any(_is_finish_panel(chunk) and chunk not in str(rows[index]["content"])
+                   for chunk in str(whole["content"]).split("\n\n")):
+            continue
+        shortened, rows[index] = rows[index], whole
+        restored = render()
+        if restored is None:
+            rows[index] = shortened
         else:
             prepared = restored
 

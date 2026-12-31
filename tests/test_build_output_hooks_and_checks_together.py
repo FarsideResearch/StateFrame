@@ -82,8 +82,10 @@ def test_the_run_finishes_and_reports_the_check_that_failed_before(tmp_path, mon
     monkeypatch.setattr(enginecheck, "Script", _OneCheckEach)
     switches = json.loads((ROOT / f"src/stateframe/profiles/{profile}.json").read_text())["switches"]
     switches.pop("STATEFRAME_CONTEXT_TOKENS", None)  # the scripted endpoint reports its own size
-    # Two of the checks may run on each version of the code.
-    switches.update({bounds.MAX_RUNS_ENV: "2", bounds.REVISION_BUDGET_ENV: "600", "STATEFRAME_CHECK_VALIDATOR": "off"})
+    # Two of the checks may run on each version of the code. The finish panel exempts first runs from that
+    # limit and reruns known failures first, so no failure would be left without a current result to report.
+    switches.update({bounds.MAX_RUNS_ENV: "2", bounds.REVISION_BUDGET_ENV: "600", "STATEFRAME_CHECK_VALIDATOR": "off",
+                     "STATEFRAME_FINISH_PANEL": "off"})
     hooks = tmp_path / "hooks.json"
     hooks.write_text(json.dumps({"schema": "stateframe-hooks/1", "hooks": [
         {"name": "format", "event": "post_tool", "tools": ["str_replace"], "writes": "changed",

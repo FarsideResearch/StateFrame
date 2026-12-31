@@ -17,6 +17,7 @@ from stateframe import _child
 from stateframe._child import SubframeBudgetExhausted, install_wire_recorder
 from stateframe.parallel_resources import SendLedger
 from stateframe.replay_tape import Replayer, build, normalized_digest
+from test_parallel_host import worker_python  # noqa: F401 (pytest fixture)
 
 
 def _isolate_child_state(monkeypatch):
@@ -440,7 +441,8 @@ def test_timed_out_physical_attempt_remains_spent_without_settlement(tmp_path, m
 
 
 @pytest.mark.host_sandbox
-def test_real_subframe_child_records_f4_policy_ledger_and_releases_slot(tmp_path, monkeypatch):
+def test_real_subframe_child_records_f4_policy_ledger_and_releases_slot(
+        tmp_path, monkeypatch, worker_python):  # noqa: F811 (pytest fixture)
     from test_parallel_host import (
         _worker_diagnostics,
         test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt,
@@ -452,7 +454,7 @@ def test_real_subframe_child_records_f4_policy_ledger_and_releases_slot(tmp_path
         tmp_path / "child-home" / ".stateframe" / "slot-leases")
     worker = tmp_path / "run" / "parallel" / "call" / "units" / "a"
     try:
-        test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_path)
+        test_real_scripted_worker_submission_seals_recorded_bytes_and_receipt(tmp_path, worker_python)
         prepared = json.loads((worker / "spec.json").read_bytes())
         assert prepared["profile"] == "r2hc3"
         request = json.loads((worker / "wire" / "0001.request.json").read_bytes())

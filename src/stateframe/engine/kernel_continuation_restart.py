@@ -1537,6 +1537,16 @@ DOCUMENTED_REJECT.update({
     "focused_check_unfit": (
         "A check could not be rendered in focus; the checkpointed memo keeps it from being retried."
     ),
+    "failing_check_review": (
+        "Failing generated checks were reviewed; the verdicts, the asked digests and the withheld records live in "
+        "the checkpointed witness state."
+    ),
+    "finish_panel_shown": (
+        "The complete finish status reached the solver; the checkpointed panel state records its revision."
+    ),
+    "finish_panel_released_done": (
+        "An explicit done left listed host-written failures unresolved; done_deferral passed on that state."
+    ),
     "focused_check_deferral": (
         "A done deferral named the focused check; the deferral itself is recorded by done_deferred."
     ),

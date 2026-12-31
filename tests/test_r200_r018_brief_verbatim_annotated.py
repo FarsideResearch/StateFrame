@@ -22,12 +22,11 @@ from fixtures.process_signals import (
     signal_run_verified,
 )
 from test_r200_f038_committing_architecture_plan import (
-    PUBLIC_RELEASE,
     _assert_wire_equal,
     _wire,
 )
 from test_r200_f060_read_only_view import _shared_profile
-from tools.front_door_notice import expected_current_request
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
@@ -262,9 +261,8 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
 
 def _compare_disabled_requests(tmp_path, tmp_path_factory, switches, **scenario):
     historical = pinned_tree(BASE, tmp_path_factory)
-    public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    public = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     shared = _shared_profile(historical, public, tmp_path / "shared-profile.json")
-    task = scenario.get("brief", BRIEF)
     released_switch = "on" if switches == ("on",) else None
     requests = {}
     for label, tree, switch, profile in (
@@ -296,9 +294,8 @@ def _compare_disabled_requests(tmp_path, tmp_path_factory, switches, **scenario)
                 assert sum(event.get("kind") == "route_proposal_preserved" for event in events) == 1
         requests[label] = raw
     _assert_wire_equal(requests["historical"], requests["historical-shared"], step="0.9.9 original/shared profile")
-    expected = [expected_current_request(body, task) for body in requests["public"]]
     for switch in switches:
-        _assert_wire_equal(expected, requests[switch or "unset"], step=f"0.12.8/current {switch or 'unset'}")
+        _assert_wire_equal(requests["public"], requests[switch or "unset"], step=f"previous release/current {switch or 'unset'}")
     if switches == (None, "off"):
         _assert_wire_equal(requests["unset"], requests["off"], step="current unset/explicit off")
 

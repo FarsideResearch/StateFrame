@@ -307,6 +307,16 @@ _V54_STARTUP_DELTA = {
     "CLI": {"added": ["stateframe.check_writes"], "missing": []},
     "engine": {"added": ["kernel_coroutine_checks"], "missing": []},
 }
+# The done gate asks kernel_finish_panel which failures hold a finish, and the function that adds failing
+# checks to a request asks both modules for their blocks. Both load with the settings off and then do nothing.
+_FINISH_PANEL_STARTUP_DELTA = {
+    "engine": {"added": ["kernel_finish_panel", "kernel_recent_commands"], "missing": []},
+}
+# A release's own profile also writes checks, and the module that writes them loads their reviewer.
+_FINISH_PANEL_RELEASE_PROFILE_DELTA = {
+    "engine": {"added": ["kernel_finish_panel", "kernel_recent_commands", "kernel_red_review"], "missing": []},
+}
+_FINISH_PANEL_SOURCE = "src/stateframe/engine/kernel_finish_panel.py"
 _STARTUP_TASK = "Inspect sample.py."
 
 
@@ -325,9 +335,28 @@ def _recent_trees(tmp_path_factory):
     return trees
 
 
-def _recent_startup_deltas(trees):
-    return {pair: _V54_STARTUP_DELTA if pair == ("frozen-53", "frozen-54") else {}
-            for pair in pairwise(trees)}
+def _recent_startup_deltas(trees, finish_panel=_FINISH_PANEL_STARTUP_DELTA):
+    deltas = {pair: _V54_STARTUP_DELTA if pair == ("frozen-53", "frozen-54") else {}
+              for pair in pairwise(trees)}
+    if isinstance(trees, dict):
+        # The step between releases that brings the finish panel, wherever the adjacent pin stands.
+        for first, second in deltas:
+            if (trees[second] / _FINISH_PANEL_SOURCE).is_file() and not (trees[first] / _FINISH_PANEL_SOURCE).is_file():
+                deltas[first, second] = finish_panel
+    return deltas
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["before_release", "after_release"])
+def test_the_finish_panel_modules_are_declared_at_the_step_that_adds_them(tmp_path, released):
+    trees = {name: tmp_path / name for name in ("frozen-53", "frozen-54", "adjacent", "current")}
+    for name in ("adjacent", "current") if released else ("current",):
+        source = trees[name] / _FINISH_PANEL_SOURCE
+        source.parent.mkdir(parents=True)
+        source.write_text("")
+    step = ("frozen-54", "adjacent") if released else ("adjacent", "current")
+    assert _recent_startup_deltas(trees) == {
+        ("frozen-53", "frozen-54"): _V54_STARTUP_DELTA, ("frozen-54", "adjacent"): {},
+        ("adjacent", "current"): {}, step: _FINISH_PANEL_STARTUP_DELTA}
 
 
 def test_startup_additions_stay_at_the_signed_54_boundary():
@@ -465,7 +494,7 @@ def test_disabled_cli_startup_module_set_with_release_profile(
         )
     assert _module_delta(inventories["release"], inventories["frozen-09"]) == _V09_STARTUP_DELTA
     assert _module_delta(inventories["frozen-09"], inventories["frozen-10"]) == _FOLLOWON_STARTUP_DELTA
-    for (first, second), expected in _recent_startup_deltas(recent).items():
+    for (first, second), expected in _recent_startup_deltas(recent, _FINISH_PANEL_RELEASE_PROFILE_DELTA).items():
         assert _module_delta(inventories[first], inventories[second]) == expected, (first, second)
     projected = [expected_current_request(body, _STARTUP_TASK, allow_check_receipt_prefix=True)
                  for body in wires["release"]]

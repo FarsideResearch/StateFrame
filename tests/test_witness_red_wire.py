@@ -22,15 +22,15 @@ from test_jit_wire_delivery_e2e import (
     _step,
     scripted_http_server,
 )
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.compare_no_mcp_requests import write_launcher
-from tools.greenfact_reference import rewrite_reference_wires
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, make_handler
 
 # Release integration with execution off (02c6b32b), the obligations-off menu (6560b9f1),
 # live-dispatch-only tools (899f84bc) and stable context-scope text (fc1bc76f).
-BASE = "899f84bcc4256069c75afd07897f80a7c738ff62"
+BASE = ADJACENT_RELEASE
 FAKE = Path(__file__).parent / "fixtures/witness_execution_fake.py"
 RED_SENTENCE = "This check fails on the current tree: "
 OBSERVATIONS = ('Expected "saved", got "pending" for café.', "The batch included a cancelled item.")
@@ -261,15 +261,13 @@ def test_partial_red_sheds_and_retries_on_next_wire(tmp_path):
 def test_witness_execution_off_preserves_base_wire(tmp_path, tmp_path_factory):
     repo = _repo(tmp_path)
     reference = pinned_tree(BASE, tmp_path_factory)
-    # Match the profiles with the independent front-door notice disabled.
-    # 62fb5c54 changed its wording; the historical green claim still has its exact guard.
     base, _ = _drive(tmp_path / "base", repo, reference, (), mode=None, front_door=False)
     default, default_events = _drive(tmp_path / "default", repo, ROOT, ("product_red",),
                                      mode=None, profile_source=reference, front_door=False)
     off, off_events = _drive(tmp_path / "off", repo, ROOT, ("product_red",), mode="off",
                              profile_source=reference, front_door=False)
     assert off == default
-    assert off == rewrite_reference_wires(base, off)
+    assert off == base
     for events in (default_events, off_events):
         seeded, = _events(events, "test_witness_seeded")
         assert seeded["receipts"] == ["receipt-0"]

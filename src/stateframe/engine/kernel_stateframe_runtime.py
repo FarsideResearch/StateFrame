@@ -20923,7 +20923,11 @@ class StateFrameRuntime:
             from kernel_done_readiness_authority import (
                 cached_decision, project_f4_submission_state,
             )
-            state = project_f4_submission_state(state, cached_decision(self))
+            from kernel_finish_panel import project, submission_view
+
+            _view = submission_view(self)
+            state = (project(state, _view) if _view is not None
+                     else project_f4_submission_state(state, cached_decision(self)))
         except (ImportError, AttributeError, TypeError, ValueError):
             pass
         if getattr(self, "stateframe_framefit_mode", "off") == "on":

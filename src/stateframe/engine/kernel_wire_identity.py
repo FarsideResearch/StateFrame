@@ -14,9 +14,9 @@ from collections.abc import Mapping
 
 
 WIRE_ID_HEX_LENGTH = 20  # 80 bits; birthday bound at 10^6 IDs is < 4.2e-13.
-_WORKSPACE_ID = re.compile(r"(?<=continuation-workspaces/)[0-9a-f]{32}(?=/)")
+_WORKSPACE_ID = re.compile(r"(?<=continuation-workspaces/)[0-9a-f]{32}(?![0-9a-f])")
 _ABSOLUTE_WORKSPACE = re.compile(
-    r"(?<![\w])/(?:[^/\s\"'\\]+/)*continuation-workspaces/[0-9a-f]{32}/repo/"
+    r"(?<![\w])/(?:[^/\s\"'\\]+/)*continuation-workspaces/[0-9a-f]{32}(?![0-9a-f])"
 )
 _PINNED_CHECK_WORKSPACE = re.compile(
     r"(?<![\w])/(?:[^/\s\"'\\]+/)*stateframe-pinned-tests-[a-z0-9_]+/repo(?=/|\b)"
@@ -263,11 +263,11 @@ def _public_identity_text(value: str, journal: object) -> str:
     if journal is None:
         # DETFIX4b: callers holding only stored output (no journal) still must not leak the
         # random continuation-workspace directory; a fixed placeholder is replay-stable.
-        value = _ABSOLUTE_WORKSPACE.sub("continuation-workspaces/<workspace>/repo/", value)
+        value = _ABSOLUTE_WORKSPACE.sub("continuation-workspaces/<workspace>", value)
         return _WORKSPACE_ID.sub("<workspace>", value)
     workspace_id = stable_wire_id(wire_run_seed(journal), "continuation-workspace")
     value = _ABSOLUTE_WORKSPACE.sub(
-        f"continuation-workspaces/{workspace_id}/repo/", value)
+        f"continuation-workspaces/{workspace_id}", value)
     value = _WORKSPACE_ID.sub(workspace_id, value)
     host_run_id = getattr(journal, "run_id", None)
     if isinstance(host_run_id, str) and host_run_id and host_run_id in value:
