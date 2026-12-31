@@ -106,6 +106,9 @@ def _canonical_off_journal(run_dir: Path) -> bytes:
                 if kind == "run_started" and key == "manifest":
                     # The source manifest necessarily differs between releases.
                     continue
+                if field == "closure_reserve" and key == "provider_slots":
+                    # Measured host time divided by the measured provider time, so it changes from run to run.
+                    continue
                 if (key in volatile_fields or key.endswith(
                         ("_hash", "_digest", "_ns", "_us", "_ms", "_seconds"))
                         or key in {"assembled_at", "created_at", "observed_at", "ts", "updated_at", "valid_until"}
@@ -179,9 +182,10 @@ def _contains_spec_ledger_state(value: object) -> bool:
 def test_spec_obligations_off_matches_public_release_requests_and_journal(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tools.adjacent_release import ADJACENT_RELEASE
     from tools.pinned_tree import pinned_tree
 
-    baseline_root = pinned_tree(SPEC_BASE_RELEASE, tmp_path_factory)
+    baseline_root = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     scenario = Scenario(
         files={"target.py": b"VALUE = 2\n"},
         task="Read target.py and summarize its value.",

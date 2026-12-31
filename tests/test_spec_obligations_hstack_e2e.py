@@ -795,10 +795,11 @@ def _discount_reference_requests(historical: list[bytes], current: list[bytes]) 
     for requests, claim, other in ((historical, OLD_CLAIM, NEW_CLAIM), (current, NEW_CLAIM, OLD_CLAIM)):
         assert [body.count(claim) for body in requests] == [0, 0, 1, 1]
         assert all(other not in body for body in requests)
-    # Both engines report the stale binding. Only the historical one retains it after the stable recheck.
+    # The stable recheck comes before the third request. Since 0.12.28 it clears the stale binding there; the historical
+    # engine keeps the row in both requests.
     assert [body.count(_STALE_BINDING_ROW) for body in historical] == [0, 0, 1, 1]
-    assert [body.count(_STALE_BINDING_ROW) for body in current] == [0, 0, 1, 0]
-    reference = [*historical[:-1], historical[-1].replace(_STALE_BINDING_ROW, b"", 1)]
+    assert [body.count(_STALE_BINDING_ROW) for body in current] == [0, 0, 0, 0]
+    reference = [*historical[:2], *(body.replace(_STALE_BINDING_ROW, b"", 1) for body in historical[2:])]
     return rewrite_reference_wires(reference, current)
 
 
@@ -808,14 +809,15 @@ def test_discount_request_parity_rejects_wrong_claims_and_binding_warnings() -> 
     old_warning = _STALE_BINDING_ROW + OLD_CLAIM
     scoped_warning = _STALE_BINDING_ROW + NEW_CLAIM
     historical = [b"read", b"edit", old_warning, old_warning]
-    current = [b"read", b"edit", scoped_warning, NEW_CLAIM]
+    current = [b"read", b"edit", NEW_CLAIM, NEW_CLAIM]
     assert _discount_reference_requests(historical, current) == current
     for third, fourth in (
         (old_warning, NEW_CLAIM),
-        (NEW_CLAIM, NEW_CLAIM),
+        (NEW_CLAIM, scoped_warning),
+        (scoped_warning, NEW_CLAIM),
         (scoped_warning, scoped_warning),
-        (scoped_warning, NEW_CLAIM + NEW_CLAIM),
-        (scoped_warning, NEW_CLAIM + b"!"),
+        (NEW_CLAIM, NEW_CLAIM + NEW_CLAIM),
+        (NEW_CLAIM, NEW_CLAIM + b"!"),
     ):
         with pytest.raises(AssertionError):
             _discount_reference_requests(historical, [*current[:2], third, fourth])

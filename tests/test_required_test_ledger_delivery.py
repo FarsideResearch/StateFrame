@@ -678,7 +678,7 @@ def test_every_ledger_failure_is_visible_as_unknown_with_a_reason(tmp_path, monk
     # A stalled pytest invocation follows the stop fallback and keeps the check outcome.
     stop_repo = tmp_path / "stop-repo"
     _write_repo(stop_repo, {
-        "test_signal.py": "import time\ndef test_signal():\n    time.sleep(5)\n",
+        "test_signal.py": "import time\ndef test_signal():\n    time.sleep(120)\n",
     })
     stop_plain = _host_check(stop_repo, required=False, timeout_s=2)
     stop_result = _host_check(stop_repo, required=True, timeout_s=2)

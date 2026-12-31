@@ -119,7 +119,9 @@ def _run(tmp_path: Path, profile: str, check: str, edits: list[dict], record_pro
 def test_the_missing_exception_is_reported_and_done_passes(tmp_path, record_property, profile):
     wire, events = _run(tmp_path, profile, EXPECTS_RAISE, [EDIT], record_property)
     assert (events[-1]["outcome"], events[-1].get("not_raised")) == ("product_red", True)
-    assert any(NOT_RAISED in request and "may be wrong" in request for request in wire)
+    # The hosted profile lists every failing generated check in one panel with one warning.
+    warning = "can be wrong" if profile == "hosted" else "may be wrong"
+    assert any(NOT_RAISED in request and warning in request for request in wire)
 
 
 @pytest.mark.parametrize("profile", PROFILES)

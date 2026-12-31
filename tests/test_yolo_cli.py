@@ -10,14 +10,13 @@ from pathlib import Path
 
 import pytest
 from _hero_profile import first_wire_difference
-from tools.front_door_notice import expected_current_request
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 YOLO_BASE = "0d82bc7a6fdccc2db2e76c0b56c8d4dbba0701a1"
-PUBLIC_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # 0.12.8
 PROFILE = Path("src/stateframe/profiles/r2hc3.json")
 REGISTRY = Path("src/stateframe/engine/switch-registry.json")
 PRICING_TASK = "Fix the pricing code so the tests pass."
@@ -202,7 +201,7 @@ def _disabled_run_effects(run: Path) -> dict[str, object]:
 
 def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path, tmp_path_factory):
     historical = pinned_tree(YOLO_BASE, tmp_path_factory)
-    release = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    release = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     compatible = _compatible_profile(historical, release, tmp_path / "compatible-profile.json")
     requests = {}
     effects = {}
@@ -229,7 +228,7 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path, tmp
     assert requests["historical"] == requests["historical-compatible"]
     # The adjacent public release also exercises every real request and the current CLI's default grant.
     actual = tuple(requests["current"])
-    expected = tuple(expected_current_request(body, PRICING_TASK) for body in requests["released"])
+    expected = tuple(requests["released"])
     assert actual == expected, first_wire_difference(actual, expected)
     assert effects["historical"] == effects["historical-compatible"]
     assert effects["released"] == effects["current"] == effects["default"]

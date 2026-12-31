@@ -1,14 +1,14 @@
-"""The allocator default and opt-out retain the pre-layout wire contracts."""
+"""The allocator default and opt-out keep the previous release's requests."""
 import os
 from pathlib import Path
 
 from test_working_set_off_parity_base import _cached_provider_hashes, _provider_hashes
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 from stateframe import profiles, runner
 
 SWITCH = "STATEFRAME_WORKING_SET_ALLOCATOR"
-OFF_BASE = "56af0dc6d6c7b632808070e137b9d95f66db882e"
 
 
 def test_shipped_profile_defaults_on_and_shell_can_opt_out(monkeypatch):
@@ -23,7 +23,7 @@ def test_shipped_profile_defaults_on_and_shell_can_opt_out(monkeypatch):
 
 def test_default_wire_equals_explicit_on_and_opt_out_restores_release_bytes(tmp_path_factory):
     root = Path(__file__).resolve().parents[1]
-    base = pinned_tree(OFF_BASE, tmp_path_factory)
+    base = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     profile = base / "src/stateframe/profiles/r2hc3.json"
     default = tuple(_provider_hashes(root, tmp_path_factory.mktemp("default-wire"), "default",
                                      hero_source_evidence="off", profile=profile))
@@ -35,7 +35,7 @@ def test_default_wire_equals_explicit_on_and_opt_out_restores_release_bytes(tmp_
     assert explicit_off == release_off
     assert default != explicit_off, "fixture must distinguish allocator ON from OFF bytes"
     assert explicit_on != release_off, (
-        "allocator-on mutant must differ from the feature-absent release")
+        "allocator-on requests must differ from the previous release with the allocator off")
 
 
 def test_profile_free_source_first_and_each_off_switch(monkeypatch):

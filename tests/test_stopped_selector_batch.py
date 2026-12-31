@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from _journal_reason_log import fresh_reason_log  # noqa: F401
 from kernel_bolt import KernelBolt
 from kernel_check_receipts import _execution_receipt_id, canonical_execution_id
 from kernel_check_watchdog import (
@@ -24,6 +25,9 @@ from kernel_step_ledger import StepLedger
 from kernel_tool_call_loop_breaker import _test_is_green
 from kernel_verdict import evaluate_required_tests
 from probes import react_repair as rr
+
+# The journals are resumed from the head read before they close, so closing must not add problems that an earlier test left behind.
+pytestmark = pytest.mark.usefixtures("fresh_reason_log")
 
 
 def _stop():

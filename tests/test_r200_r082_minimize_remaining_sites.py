@@ -24,7 +24,6 @@ from test_r200_f038_committing_architecture_plan import (
 )
 from test_r200_f060_read_only_view import SOURCE_EVIDENCE
 from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
-from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, make_handler, serve
@@ -269,11 +268,8 @@ def test_r082_minimize_remaining_sites_off_request_bytes_match_pinned_099(
         assert all(PREFIX.strip().encode() not in body for body in trace), label
     _assert_wire_equal(traces["historical"], traces["historical-shared"], step="original 0.9.9 profile")
     mode = "unset" if compact is None else "off"
-    projected = [expected_current_request(body, TASK) for body in traces["public"]]
-    assert projected != traces["public"]
-    _assert_wire_equal(projected, traces[f"adjacent-{mode}"], step="signed public .8/frozen .9")
-    _assert_wire_equal(traces["adjacent-unset"], traces["adjacent-off"], step="frozen .9 unset/explicit off")
-    _assert_wire_equal(traces[f"adjacent-{mode}"], traces[f"current-{mode}"], step="frozen .9/current .10")
+    _assert_wire_equal(traces["adjacent-unset"], traces["adjacent-off"], step="previous release unset/explicit off")
+    _assert_wire_equal(traces[f"adjacent-{mode}"], traces[f"current-{mode}"], step="previous release/current")
     _assert_wire_equal(traces["current-unset"], traces["current-off"], step="current unset/explicit off")
     _assert_historical_host_evolution(traces["historical"], traces["public"])
 

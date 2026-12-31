@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,13 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from _hero_profile import first_wire_difference, with_current_front_door_notice
+from _hero_profile import first_wire_difference
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 from tools.sandbox_temp import timeout_scale
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8 release
+BASE = ADJACENT_RELEASE
 SWITCH = "STATEFRAME_OUTCOME_MILESTONES"
 BRIEF = (
     "Make percentage discounts return the discounted price. "
@@ -148,7 +148,6 @@ def test_f040_work_backward_requested_off_request_bytes_match_pinned_099(tmp_pat
     expected = _provider_requests(base, tmp_path / "base", "unset", reference=base)
     assert all(b"[StateFrame]" in wire and b"[OUTCOME MILESTONES]" not in wire
                for wire in expected)
-    expected = tuple(with_current_front_door_notice(wire, BRIEF) for wire in expected)
     assert b"str_replace" in expected[2] and b"100 - percent" in expected[2]
     assert expected[2] == expected[3]
     for mode in ("unset", "off"):
@@ -176,7 +175,6 @@ def test_f040_disabled_wire_matches_pinned_after_capacity_retry(
     assert len(expected.requests) == len(actual.requests) == 2
     assert BRIEF.encode() in expected.requests[0]
     assert len(expected.requests[1]) < len(expected.requests[0])
-    task = f"{BRIEF} Fix app.py so VALUE is 7."
     from kernel_capacity_retry import RETRY_DENOMINATOR, RETRY_NUMERATOR, retry_limits
 
     def retry_max_tokens(case):
@@ -194,20 +192,10 @@ def test_f040_disabled_wire_matches_pinned_after_capacity_retry(
         assert json.loads(case.requests[1])["max_tokens"] == room
         return room
 
-    # max_tokens follows the rejected request's measured size, which includes the old notice.
-    # Each side must match its own recomputed value, then the rest of the wire is byte-equal.
+    # Each side must match the value that the product's own sizing gives.
     retry_max_tokens(expected)
     retry_max_tokens(actual)
-
-    def comparable(index, wire):
-        wire = with_current_front_door_notice(wire, task)
-        if index == 1:
-            wire = re.sub(rb'"max_tokens": \d+', b'"max_tokens": N', wire)
-        return wire
-
-    wanted = tuple(comparable(i, wire) for i, wire in enumerate(expected.requests))
-    seen = tuple(comparable(i, wire) for i, wire in enumerate(actual.requests))
-    assert seen == wanted, first_wire_difference(seen, wanted)
+    assert actual.requests == expected.requests, first_wire_difference(actual.requests, expected.requests)
 
 
 def test_f040_work_backward_requested_switch_defaults_off(monkeypatch):

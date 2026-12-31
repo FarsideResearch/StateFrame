@@ -5921,7 +5921,12 @@ class RequestCapture:
                 meter = _request_token_meter(runtime, self)
                 meter.observe_provider_usage(
                     len(wire), provider_usage.read(response), body=final_wire_body, journal=self.journal)
-            if (witness_confirmation is not None and witness_reds
+            if __package__:
+                from .kernel_finish_panel import enabled as finish_panel_enabled
+            else:
+                from kernel_finish_panel import enabled as finish_panel_enabled
+            # The finish panel can be on the wire with no failing check beside it.
+            if (witness_confirmation is not None and (witness_reds or finish_panel_enabled())
                     and witness_runtime is not None and not is_auxiliary(self)):
                 witness_confirmation.append(_WitnessWireConfirmation(
                     runtime=witness_runtime, rail=witness_rail, reds=witness_reds, wire=wire,

@@ -9,6 +9,16 @@ binary bytes. A successful shell observation does not establish that project che
 
 The next request can still contain a partial shell reply. StateFrame can keep a complete foreground file summary only when it matches the saved command and numeric exit status and fits the request limits. A timeout or a missing record can leave the summary incomplete. Check the workspace changes before repeating the command.
 
+When one reply holds several calls, some results are still missing from the next request:
+
+- The result of a command that stands before an edit in the same reply. An edit clears earlier command results, because they describe older code. Send the command on its own when its result matters.
+- An earlier failed check, when the request is too large and something has to be left out. The request does not say that it is missing. The newest failed check still stands in the request. With the hosted profile this can happen somewhat more often, because the results of recent commands and the diff of the model's own changes also need room.
+- The results of searches and folder listings, except when one is the last call of the reply.
+
+When a request is close to or over its size limit and a text in it says that public tests or checks passed, StateFrame can wrongly treat it as the final step. Usually that text is StateFrame's own notice after passing checks, but a file or a command's output can contain it too. The request then leaves out the stop notice, some results from the last reply and other notices. It does not say which, although all tools are still offered. Earlier releases do this too.
+
+A search without hits, or in a folder that does not exist, can still show the full folder path of the run.
+
 On a task without a configured check, the automatic acceptance checklist holds 64 entries. One instruction may need several entries. If a required check is left out, review the saved files and the first omitted check before applying changes. A successful syntax check alone cannot establish full coverage.
 
 A Python definition hint is optional. A miss in a large search scope may take longer to resolve. A malformed file or a definition outside the requested scope can leave a search without a hint.
@@ -28,6 +38,7 @@ Recovery from a broken starting project requires the default pytest command, all
 A test command can hold a plugin option that StateFrame does not know, followed by a bare word such as `tests`. StateFrame cannot tell whether that word is the option's value or a test directory, and treats it as the value. Write the option as `--option=value`, or name the target as `tests/`.
 
 Command output shows the project folder as `.`. A program that prints an absolute path inside the project therefore appears to print a relative one. Compare such paths inside the program instead of reading them from the output. With `STATEFRAME_SHELL_STATE` on, paths are not shortened this way.
+When the starting code cannot be imported and the test command names no target, StateFrame cannot list the selected tests at the start. If the task names test files or an API, only those tests are required before the agent can finish. The final check still runs everything the command selects, so it can fail after the agent has finished. Name the target in the command, such as `pytest tests/`, to require all of them earlier. Without a named test or API, every file the command selects has to be collected and pass.
 
 Pytest retry details need a recognizable failure summary. Truncated output, ambiguous delimiters and custom reporters can still hide part of an example ID. Extra outcome counts require a matching, complete pytest report. One call means pytest entered a test body. It does not establish that a specific assertion or product operation ran. Mixed totals alone cannot identify which example skipped.
 

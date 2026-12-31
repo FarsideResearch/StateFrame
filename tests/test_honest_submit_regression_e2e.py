@@ -197,10 +197,11 @@ def test_resume_reuses_the_recorded_base_pass_set(tmp_path: Path, monkeypatch):
 
 def test_switch_off_keeps_request_bytes_at_base(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory,
                                                 monkeypatch):
+    from tools.adjacent_release import ADJACENT_RELEASE
     from tools.pinned_tree import pinned_tree
 
     monkeypatch.delenv(MODE, raising=False)
-    baseline_root = pinned_tree(OFF_PARITY_BASE, tmp_path_factory) / "src"
+    baseline_root = pinned_tree(ADJACENT_RELEASE, tmp_path_factory) / "src"
     sequences = []
     for name, source_root, profile_root, mode in (
         ("base", baseline_root, baseline_root, None),

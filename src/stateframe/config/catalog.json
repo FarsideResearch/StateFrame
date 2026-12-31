@@ -1485,7 +1485,7 @@
     ],
     "default": true,
     "meaning": "Retire generated checks that contradict the task documents",
-    "help": "Review each new acceptance witness against the task and its documents before saving it. Withhold a check only if the reviewer identifies a contradiction with exact quotes from both sources. The author gets one replacement attempt. Uncertain checks remain active. Review cannot pass checks or approve completion.",
+    "help": "Review generated acceptance witnesses against the task and its documents, at the time check_validator_timing sets. Withhold a check only if the reviewer identifies a contradiction with exact quotes from both sources. Uncertain checks remain active. Review cannot pass checks or approve completion.",
     "class": "advanced",
     "status": "on",
     "reason": "Enabled in the hosted profile. A custom profile that omits this setting leaves it disabled.",
@@ -1494,7 +1494,7 @@
     "needs": [],
     "section": 7,
     "project_safe": false,
-    "cost_note": "One review per witness and at most one follow-up for computed facts. Both count toward check_validator_max_calls. A replacement requires an extra author call and its own review."
+    "cost_note": "One review per reviewed witness and at most one follow-up for computed facts. Both count toward check_validator_max_calls. With authoring timing, a replacement needs an extra author call and its own review."
   },
   {
     "key": "check_validator_max_calls",
@@ -1575,6 +1575,31 @@
     "section": 7,
     "project_safe": false,
     "cost_note": "Reasoning tokens on each validator call."
+  },
+  {
+    "key": "check_validator_timing",
+    "env": "STATEFRAME_CHECK_VALIDATOR_TIMING",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "authoring",
+      "first_failure"
+    ],
+    "default": "first_failure",
+    "meaning": "When a generated check is compared with the task documents",
+    "help": "first_failure writes each check without a review and reviews it once, just before its first failure would be shown. That call also gets the failure and the product source from before the task. authoring reviews every check before it is written and allows one replacement. A check that passed earlier in the run is not reviewed after it fails.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Most generated checks never fail, so reviewing them up front spends a call each for little.",
+    "flip_release": null,
+    "since": "0.12.66",
+    "needs": [],
+    "section": 7,
+    "project_safe": false,
+    "cost_note": ""
   },
   {
     "key": "check_visible_acceptance",
@@ -4977,6 +5002,31 @@
     "section": 14,
     "project_safe": false,
     "cost_note": ""
+  },
+  {
+    "key": "finish_panel",
+    "env": "STATEFRAME_FINISH_PANEL",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "bool",
+    "choices": [
+      true,
+      false
+    ],
+    "default": true,
+    "meaning": "Show the model its own changes, every failing generated check and whether it may finish",
+    "help": "Once the product differs from the starting code, each request carries a diff of the model's own changes. When the project's checks pass, it also lists every failing generated check with its requirement, code and result, and says what done will do. A generated check that failed can be wrong, so after the model has received it, an explicit done submits the code and reports the check as unresolved. A generated check that passed earlier in the run comes first in the list and is marked. A done while the project's checks fail is refused at first. If the model repeats it, the run can end, and it is reported as failed. Needs decoupled witnesses.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Enabled in the shipped profile. A custom profile that omits this setting leaves it disabled.",
+    "flip_release": null,
+    "since": "0.12.66",
+    "needs": [],
+    "section": 7,
+    "project_safe": false,
+    "cost_note": "Up to 16 KiB of request text after the first product change; no extra model calls."
   },
   {
     "key": "first_green_disclosure",
@@ -15389,6 +15439,31 @@
     "section": 7,
     "project_safe": false,
     "cost_note": ""
+  },
+  {
+    "key": "recent_commands",
+    "env": "STATEFRAME_RECENT_COMMANDS",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "bool",
+    "choices": [
+      true,
+      false
+    ],
+    "default": true,
+    "meaning": "Keep the results of commands already run on the current code",
+    "help": "Each main request carries the shell commands run since product code and tests last changed, with exit code and shortened output, in up to 5,000 bytes. Without it a request holds only the newest command's result, and the model runs earlier commands again to see them. A change to product code or tests clears the list. Needs generated acceptance checks (spec_witnesses).",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Enabled in the shipped profile. A custom profile that omits this setting leaves it disabled.",
+    "flip_release": null,
+    "since": "0.12.66",
+    "needs": [],
+    "section": 7,
+    "project_safe": false,
+    "cost_note": "Up to 5,000 bytes of request text; no extra model calls."
   },
   {
     "key": "record_parallel_token_usage",
@@ -26164,7 +26239,7 @@
     },
     "default": 12,
     "meaning": "Maximum ordinary witness files started per revision",
-    "help": "Start files without prior results first, then those waiting longest. Defer additional files and keep their results on the earlier revision. Bound test nodes and public rechecks run separately. Zero removes this limit.",
+    "help": "Start files without prior results first, then those waiting longest. Defer additional files and keep their results on the earlier revision. With finish_panel on, a file's first run does not count toward this limit. Bound test nodes and public rechecks run separately. Zero removes this limit.",
     "class": "advanced",
     "status": "on",
     "reason": "With either limit enabled, StateFrame can reuse results unaffected by an edit.",

@@ -27,7 +27,7 @@ The server-visible action list grows as actions first appear, but each step stil
 
 If StateFrame automatically selects `compileall`, the final build checks new Python modules too. Supply your own test command when you need to verify behavior. That command controls which files it checks.
 
-When a generated check uses `asyncio.run`, look for its test result in the run summary. Review confirms that the check appears consistent with your request. Only running the test can show whether the code passes it. The summary also lists generated checks that still fail or were not run on the delivered files. A model writes these checks, so review them against your request.
+When a generated check uses `asyncio.run`, look for its test result in the run summary. Review confirms that the check appears consistent with your request. Only running the test can show whether the code passes it. The summary also lists generated checks that still fail or were not run on the delivered files. With the hosted profile, a run can finish while some of them fail. A `done` while your project's checks fail is refused at first. If the model repeats it, the run can end, and it is reported as failed. A model writes the generated checks, so review them against your request. The [`finish_panel` setting](docs/guide/configuration.md) controls this.
 
 After a rejected edit, a successful foreground shell command such as `cat shop/pricing.py` keeps its output in the latest tool reply. With a complete matching record and no changes to the workspace or the run's Python environment, the prior refusal still points to the rejected edit. A passing test result still requires a check.
 

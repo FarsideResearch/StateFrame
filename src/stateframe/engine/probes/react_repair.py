@@ -13803,6 +13803,10 @@ def work(d, *, resume=None):
                             "witness_authoring_started", step=step,
                             revision=_witness_state["authoring_green_revision"], dispatch=False)
                         _witness_state["authoring_started"] = True
+                    from kernel_finish_panel import refresh_public_result
+                    from kernel_requirement_recheck import _green_now as _public_green_now
+
+                    _green_before_wave = _public_green_now(measurement)
                     _authored_witnesses = _advance_blind_witness_authoring(
                         _witness_state, _witness_journal, step=step, spec_text=_witness_spec,
                         root=pathlib.Path(root), choice=_decide2_choice,
@@ -13816,6 +13820,7 @@ def work(d, *, resume=None):
                     if _authored_witnesses:
                         _bind_blind_witness_writes(
                             measurement, _pre_authoring_binding, _witness_state, _authored_witnesses)
+                        refresh_public_result(measurement, was_green=_green_before_wave)
             _visible_revision = (_visible_no_break_revision(measurement, pathlib.Path(root), d)
                                  if _visible_no_break_on else None)
             _execute_witnesses = (_witness_decoupled or _route_witness_atoms
@@ -13842,11 +13847,25 @@ def work(d, *, resume=None):
                 elif _step_witness_state is not None and (
                     atom_checks(_step_witness_state) or witness_paths(_step_witness_state)
                 ):
+                    # Saved with the step, so a restored step does not run further checks.
+                    _new_execution_step = _step_witness_state.get("execution_step") != step
+                    _step_witness_state["execution_step"] = step
                     execute_current(
                         pathlib.Path(root), _step_witness_state, measurement.journal,
                         visible_check=lambda state=_step_witness_state: _check_witness_repair_public(
                             measurement, state, pathlib.Path(root), fn, d),
+                        continue_waiting=_new_execution_step,
                     )
+            if _witness_decoupled and _witness_state is not None and _witness_journal is not None:
+                from kernel_red_review import enabled as _red_review_on, review_failing_checks
+
+                if _red_review_on():
+                    review_failing_checks(
+                        measurement, _witness_state, _witness_journal,
+                        validator=functools.partial(
+                            _host_check_validator, _decide2_choice, spec_text=_witness_spec,
+                            state=_witness_state, journal=_witness_journal),
+                        initial_sources=locals().get("_initial_product_sources"))
             if _testmaker_on:
                 _testmaker_admitted = _run_testmaker(
                     measurement, d, brief, root, API, KEY, trigger="green", boundary=step)
@@ -13864,8 +13883,13 @@ def work(d, *, resume=None):
                     measurement, d, _remaining_budget_units(),
                     root=pathlib.Path(root) if root is not None else None,
                     initial_sources=locals().get("_initial_product_sources"))
+            from kernel_recent_commands import note as _note_recent_commands
+
+            _note_recent_commands(measurement, msgs)
             _kernel_checkpoint.save_point(sys._getframe(), step, POC)
             _kernel_checkpoint.freeze_warm_heap(step)
+            measurement._finish_panel_sources = (
+                root, locals().get("_initial_product_sources"), frozenset(created_this_run))
             # prepare() closes the previous native call and records its receipt.
             # Before closure a finished singleton still looks like an incomplete batch.
             _watch_after_close = (_progress_watch is not None and bookmarks_enabled()

@@ -3,6 +3,12 @@
 The hosted profile enables file-count and elapsed-time limits. Neither interrupts
 a running check. Bound test nodes and visible rechecks run separately.
 
+With the finish panel on, a check's first run does not count toward the file limit.
+The model may finish on the request that shows the first results, so a check left
+waiting then would have been written for nothing. The elapsed-time limit still
+holds, and checks that failed last time go before everything but the focused one.
+A check that passed earlier in the run and then failed reruns whatever the limits.
+
 The static import graph can carry earlier results for unaffected files. Changes
 it cannot attribute make all files eligible. Unobserved files have priority,
 then files waiting longest. A deferred result keeps its original revision.
@@ -15,7 +21,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
@@ -46,6 +52,13 @@ def bounds(environ: Mapping[str, str] | None = None) -> tuple[int, float] | None
     runs = int(_nonnegative(MAX_RUNS_ENV, source.get(MAX_RUNS_ENV, "0"), integer=True))
     budget = _nonnegative(REVISION_BUDGET_ENV, source.get(REVISION_BUDGET_ENV, "0"), integer=False)
     return None if runs == 0 and budget == 0 else (runs, budget)
+
+
+def waiting(previous: Mapping[str, object], idents: Sequence[str]) -> bool:
+    """True when a check has not run at all yet."""
+    saved = previous.get(_STATE)
+    observed = saved.get("observed", {}) if isinstance(saved, Mapping) else {}
+    return isinstance(saved, Mapping) and any(ident not in observed for ident in idents)
 
 
 def tree_digests(root: Path) -> dict[str, str]:
@@ -81,6 +94,7 @@ class RevisionPlan:
                                                  in dict(saved.get("trees", {})).items()}
         self.sequence = int(saved.get("sequence", 0)) + 1
         self.ran: list[str] = []
+        self.uncounted = 0
         self.carried: dict[str, str] = {}
         self.skipped: dict[str, str] = {}
         self._graph = None
@@ -113,30 +127,41 @@ class RevisionPlan:
         return not approximate and path not in impacted
 
     # -- ordering and limits ----------------------------------------------------
-    def order(self, idents: Sequence[str], *, first: str | None = None) -> list[str]:
+    def order(self, idents: Sequence[str], *, first: str | None = None,
+              failing: Collection[str] = ()) -> list[str]:
         """Never observed first, then the longest unobserved; ties keep their given order.
 
         ``first`` (the focused failing check) is admitted before every other check, so the
         check the solver is shown is never the one the run cap or time budget skips.
+        ``failing`` checks come next, so a known failure is not left without a current result.
         """
         position = {ident: index for index, ident in enumerate(idents)}
         ordered = sorted(idents, key=lambda ident: (
-            ident in self.observed, self.observed.get(ident, [None, 0])[1], position[ident]))
+            ident not in failing, ident in self.observed, self.observed.get(ident, [None, 0])[1], position[ident]))
         if first is not None and first in position:
             ordered.remove(first)
             ordered.insert(0, first)
         return ordered
 
-    def admit(self) -> str | None:
-        """None when one more check file may run now, else the reason it may not."""
-        if self.max_runs and len(self.ran) >= self.max_runs:
+    def never_run(self, ident: str) -> bool:
+        return ident not in self.observed
+
+    def admit(self, *, first_run: bool = False, regressed: bool = False) -> str | None:
+        """None when one more check file may run now, else the reason it may not.
+
+        A regressed check holds up done, so it is never left without a current result.
+        """
+        if regressed:
+            return None
+        if not first_run and self.max_runs and len(self.ran) - self.uncounted >= self.max_runs:
             return "run_cap"
         if self.budget and self.clock() - self.started >= self.budget:
             return "time_budget"
         return None
 
-    def note_run(self, ident: str) -> None:
+    def note_run(self, ident: str, *, counted: bool = True) -> None:
         self.ran.append(ident)
+        self.uncounted += not counted
         self.note_observed(ident)
 
     def note_observed(self, ident: str) -> None:
@@ -169,4 +194,4 @@ class RevisionPlan:
 
 
 __all__ = ["EVENT", "MAX_RUNS_ENV", "REVISION_BUDGET_ENV", "RevisionPlan", "bounds",
-           "changed_paths", "tree_digests"]
+           "changed_paths", "tree_digests", "waiting"]

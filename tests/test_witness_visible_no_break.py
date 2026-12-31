@@ -10,10 +10,10 @@ import enginecheck
 import pytest
 from test_jit_wire_delivery_e2e import _step
 from test_witness_decoupled_loop import _events, _scenario
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 
 SWITCH = "STATEFRAME_VISIBLE_NO_BREAK"
-BEFORE_VISIBLE_NO_BREAK = "899f84bcc4256069c75afd07897f80a7c738ff62"
 NODE = "tests/test_core.py::test_add[original case]"
 CARRIED = (
     "Executed check: these visible tests PASSED before your last edits and FAIL now (regression):\n"
@@ -187,8 +187,10 @@ def test_visible_no_break_off_preserves_solver_request_bytes(tmp_path, tmp_path_
     switches = {
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_WITNESS_DECOUPLED": "off",
+        "STATEFRAME_TESTMAKER": "off",
+        SWITCH: "off",
     }
-    base = pinned_tree(BEFORE_VISIBLE_NO_BREAK, tmp_path_factory)
+    base = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     profile_flag, profile, *other_args = scenario.cli_args
     base_profile = tmp_path / "before-profile.json"
     shutil.copyfile(profile, base_profile)
@@ -197,7 +199,7 @@ def test_visible_no_break_off_preserves_solver_request_bytes(tmp_path, tmp_path_
     _keep_base_switches(base_scenario, base)
     before = enginecheck.run(base_scenario, tmp_path / "before", source_root=base)
     trace = enginecheck.run(
-        replace(scenario, switches={**switches, "STATEFRAME_TESTMAKER": "off", SWITCH: "off"}),
+        replace(scenario, switches=switches),
         tmp_path / "disabled")
 
     assert trace.exit_code == before.exit_code == 0, trace.output + before.output

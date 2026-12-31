@@ -328,6 +328,21 @@ print(json.dumps({"imports": imports, "journal_dir": str(journal.path.parent)}))
 '''
 
 
+def _without_process_identity(rows: bytes) -> bytes:
+    """Send records without what every process has of its own: its number, its start and the time of the send."""
+    kept = []
+    for line in rows.splitlines():
+        row = json.loads(line)
+        process, _, send = row["id"].rpartition(":")
+        assert re.fullmatch(r"\d+-\d+", process), row
+        row["id"] = f"<process>:{send}"
+        if row["event"] == "start":
+            assert process.startswith(f"{row['pid']}-") and row["started_unix"] > 0
+            row.update(pid="<process>", started_unix="<time>")
+        kept.append(json.dumps(row, sort_keys=True))
+    return "\n".join(kept).encode()
+
+
 def _run_record_fixture(source, run, *, ambient):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("OTEL_", "STATEFRAME_", "REACT_", "PYTHON", "KERNEL_", "DS_"))}
@@ -340,6 +355,8 @@ def _run_record_fixture(source, run, *, ambient):
     for path in run.rglob("*"):
         if path.is_file():
             data = journal_bytes(path) if path.name in {"events.jsonl", "events.jsonl.xz"} else path.read_bytes()
+            if path.name == "send-starts.jsonl":
+                data = _without_process_identity(data)
             records[path.relative_to(run).as_posix()] = data
     records["raw-journal.jsonl"] = journal_bytes(payload["journal_dir"], decompress=True)
     return payload["imports"], records
@@ -366,7 +383,7 @@ def test_native_raw_requests_journals_receipts(tmp_path, otel_absent_source, ote
     assert b'"kind":"check_receipt"' in expected[journal]
     assert request in expected and "sends.jsonl" in expected
     assert actual == expected, "native requests, journals and receipts differ"
-    for name in (request, "sends.jsonl", journal):
+    for name in (request, "sends.jsonl", "send-starts.jsonl", journal):
         planted = {**actual, name: actual[name] + b" "}
         with pytest.raises(AssertionError, match="file inventory"):
             _assert_native_tree_equal(expected, planted)

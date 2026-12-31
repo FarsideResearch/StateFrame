@@ -40,6 +40,7 @@ from kernel_request_budget import _wire_bytes
 from kernel_request_diet import apply_diet
 from test_r200_f038_committing_architecture_plan import _assert_wire_equal
 from test_r200_f060_read_only_view import PUBLIC, _shared_profile
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -359,7 +360,7 @@ def _expected_chart_request(raw):
 
 def _pinned_off_requests(tmp_path, tmp_path_factory, repo, bundle, *, allocator=None):
     base = pinned_tree(OFF_PARITY_BASE, tmp_path_factory)
-    published = pinned_tree(PUBLIC, tmp_path_factory)
+    published = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     shared = _shared_profile(base, published, tmp_path / "shared-profile.json")
     profile = json.loads(shared.read_bytes())
     # Both adjacent releases deliver this guidance by default. Keep the parity
@@ -384,7 +385,7 @@ def _pinned_off_requests(tmp_path, tmp_path_factory, repo, bundle, *, allocator=
             runs[label] = run.rename(tmp_path / f"{label}-run")
     _assert_wire_equal(traces["historical"], traces["historical-shared"], step="historical original/shared profile")
     released = [_expected_chart_request(raw) for raw in traces["public"]]
-    _assert_wire_equal(released, traces["default"], step="0.12.8/current chart parity")
+    _assert_wire_equal(released, traces["default"], step="adjacent release/current chart parity")
     _assert_wire_equal(traces["default"], traces["explicit-off"], step="current unset/explicit off")
     assert len({(path / "final.diff").read_bytes() for path in runs.values()}) == 1
     return traces["historical"], tuple(runs.values())

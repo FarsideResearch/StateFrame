@@ -525,3 +525,16 @@ def test_broken_replacement_callback_does_not_lose_other_checks(tmp_path, monkey
     else:
         assert "O1" not in authored
         assert state["blind_witnesses"]["O1"]["host_fault"] == "contradicts_documents"
+
+
+def test_first_failure_timing_writes_every_check_without_a_review(tmp_path, monkeypatch):
+    _validator_on(monkeypatch)
+    monkeypatch.setenv("STATEFRAME_CHECK_VALIDATOR_TIMING", "first_failure")
+    coupled = Model()
+    _author(tmp_path / "coupled", coupled)
+    assert validator.TOOL_NAME in coupled.tools()  # a coupled failure refuses done, so its check is reviewed first
+    monkeypatch.setenv("STATEFRAME_WITNESS_DECOUPLED", "on")
+    model = Model()
+    root, _state, _recorder, authored = _author(tmp_path, model)
+    assert set(authored) == {"O1", "O2"} and model.tools() == ["decide2_answer"] * 2
+    assert "2024, 10, 27" in (root / authored["O1"]).read_text(encoding="utf-8")

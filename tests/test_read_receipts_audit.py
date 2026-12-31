@@ -292,15 +292,17 @@ def test_shell_capture_failure_or_unproven_bytes_never_break_reply(shell_setup, 
 
 def _grep_route(source=None):
     tree = ast.parse(source if source is not None else (ENGINE / "probes/react_repair.py").read_text())
-    node = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
-                and ast.unparse(n.test) == "line.startswith('grep ')")
+    # A short branch elsewhere has the same condition, so take the long one: the search route itself.
+    node = max((n for n in ast.walk(tree) if isinstance(n, ast.If)
+                and ast.unparse(n.test) == "line.startswith('grep ')"),
+               key=lambda n: n.body[-1].end_lineno - n.body[0].lineno)
     loop = ast.For(target=ast.Name(id="_", ctx=ast.Store()),
         iter=ast.Tuple(elts=[ast.Constant(1)], ctx=ast.Load()), body=node.body, orelse=[])
     return compile(ast.fix_missing_locations(ast.Module(body=[loop], type_ignores=[])), "grep_route", "exec")
 
 
-def _grep(rt, root, *, native=False, source=None, bolt=None):
-    env = dict(line="grep VALUE app.py", _name="grep" if native else "",
+def _grep(rt, root, *, native=False, source=None, bolt=None, line="grep VALUE app.py", interventions=False):
+    env = dict(line=line, _name="grep" if native else "",
         _args={"pattern": "VALUE", "path": "app.py"} if native else {},
         begin_read_attempt=receipts.begin_read_attempt, measurement=rt, root=root,
         tool_call_id="grep-call" if native else None, Mapping=Mapping,
@@ -310,7 +312,7 @@ def _grep(rt, root, *, native=False, source=None, bolt=None):
         bolt=bolt if bolt is not None else SimpleNamespace(
             receipt=lambda *a, **k: None, sure_observe=lambda *a: None),
         _indexed_grep_symbols=indexed_grep_symbols_enabled(),
-        interventions=False, os=os, pathlib=pathlib, re=re, sys=sys, json=json, msgs=[],
+        interventions=interventions, os=os, pathlib=pathlib, re=re, sys=sys, json=json, msgs=[],
         _workspace_truth=SimpleNamespace(enabled=lambda: False,
             render_legacy_symbol_answer=lambda *args: ""))
     exec(_grep_route(source), env)
@@ -327,21 +329,29 @@ def test_grep_source_reply_has_exactly_one_result(tmp_path, native):
 
 
 def test_grep_symbol_switch_selects_indexed_and_legacy_rendering(tmp_path, monkeypatch):
+    """The two renderings differ only when a search finds nothing and a definition can be suggested."""
     import kernel_navigation_pages as navigation
 
-    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    (tmp_path / "app.py").write_text("def value():\n    return 1\n")
     monkeypatch.setenv("STATEFRAME_OWNER_COORDS", "on")
     monkeypatch.setenv("STATEFRAME_TURN_REPO_INTEL", "on")
     monkeypatch.setattr(navigation, "render_grep_result",
                         lambda page, **kwargs: page.text + "\nlegacy rendering")
 
-    monkeypatch.setenv("STATEFRAME_TURN_INDEXED_READS", "off")
-    legacy = _grep(runtime(tmp_path), tmp_path)
-    monkeypatch.setenv("STATEFRAME_TURN_INDEXED_READS", "on")
-    indexed = _grep(runtime(tmp_path), tmp_path)
+    def search(line):
+        bolt = SimpleNamespace(receipt=lambda *a, **k: None, sure_observe=lambda *a: None,
+                               grep_symbol_advisory=lambda pattern, page: "\nindexed advice")
+        return _grep(runtime(tmp_path), tmp_path, bolt=bolt, line=line, interventions=True)
 
-    assert "VALUE = 1" in indexed
-    assert legacy == indexed + "\nlegacy rendering"
+    replies = {}
+    for switch in ("off", "on"):
+        monkeypatch.setenv("STATEFRAME_TURN_INDEXED_READS", switch)
+        replies[switch] = (search("grep 'return 1' app.py"), search("grep 'class value' app.py"))
+    (legacy_hit, legacy_miss), (indexed_hit, indexed_miss) = replies["off"], replies["on"]
+
+    assert "return 1" in indexed_hit and legacy_hit == indexed_hit
+    assert indexed_miss.endswith("\nindexed advice") and legacy_miss.endswith("\nlegacy rendering")
+    assert indexed_miss.removesuffix("indexed advice") == legacy_miss.removesuffix("legacy rendering")
 
 
 @pytest.mark.parametrize("native,allocator", [(True, "on"), (True, "off"), (False, "on")])

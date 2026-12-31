@@ -6,9 +6,10 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 
 if __package__:
-    from . import kernel_issue_export_reds, kernel_witness_execution
+    from . import kernel_finish_panel, kernel_issue_export_reds, kernel_witness_execution
     from .kernel_measurement import iter_journal_records
 else:
+    import kernel_finish_panel
     import kernel_issue_export_reds
     import kernel_witness_execution
     from kernel_measurement import iter_journal_records
@@ -38,15 +39,19 @@ def register_source(name: str, fn: Callable[[object], Sequence[str]]) -> None:
     _sources.setdefault(name, fn)
 
 
-def _open_reds(runtime: object) -> Sequence[str]:
+def _current_reds(runtime: object) -> Sequence:
     witness = kernel_witness_execution
     read_open = getattr(witness, "open_product_reds", None)
     if not callable(read_open):
         return ()
     reds = read_open(runtime)
-    if not reds or not witness.reds_are_current(runtime):
-        return ()
-    return [verdict.receipt_id for verdict in reds]
+    return reds if reds and witness.reds_are_current(runtime) else ()
+
+
+def _open_reds(runtime: object) -> Sequence[str]:
+    """Failures that hold this done. The finish panel releases host-written ones the solver has seen."""
+    return [verdict.receipt_id
+            for verdict in kernel_finish_panel.open_blockers(runtime, _current_reds(runtime))]
 
 
 def red_notice(runtime: object, journal: object | None = None) -> str:
@@ -72,7 +77,8 @@ def _missing_exports(runtime: object) -> Sequence[str]:
 
 
 def has_open_reds(runtime: object) -> bool:
-    return enabled() and bool(_open_reds(runtime))
+    """Any open failure, released or not: host-initiated finishes still wait for all of them."""
+    return enabled() and bool(_current_reds(runtime))
 
 
 def has_pending_deferral(runtime: object) -> bool:
@@ -134,11 +140,13 @@ def decide(runtime, journal) -> Mapping[str, list[str]] | None:
             payload["exports"] = []
     if not any(payload.values()):
         setattr(runtime, PASSED_ATTR, True)
+        kernel_finish_panel.note_release(runtime, journal, _current_reds(runtime))
         return None
     setattr(runtime, PASSED_ATTR, False)
     step = getattr(getattr(runtime, "owner", None), "current_step", None)
     journal.emit("done_deferred", **payload, step=step, dispatch=False)
     if payload["reds"]:
+        kernel_finish_panel.note_deferral(runtime)
         kernel_witness_execution.queue_red_reshow(runtime)
     return payload
 

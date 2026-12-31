@@ -20,13 +20,14 @@ from _stateframe_home import isolated_stateframe_home
 from engine_run import run_monitored
 from fixtures.process_signals import signal_run_owned
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
+from tools.adjacent_release import ADJACENT_RELEASE
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH = "STATEFRAME_GREEN_PARTIAL_DONE"
 # Integration tip that pins the off-wire bytes: it carries the harness card and tool-menu tail
 # of the tool-surface composition, which moved the bytes after the published 0.10.9 release.
-PARITY_BASELINE = "74e2106167b7c9285f4a686ca0005501039dc2cd"
+PARITY_BASELINE = ADJACENT_RELEASE
 
 
 def baseline_off_switch(baseline_src):

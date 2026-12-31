@@ -125,6 +125,12 @@ def done_open_obligations_finding(
         if not ids:
             _skip(runtime, "no_open_ids")
             return None
+        from kernel_finish_panel import shown_at_current_revision
+
+        if shown_at_current_revision(runtime):
+            # The solver decided with every failing check in view; a second refusal adds nothing.
+            _skip(runtime, "finish_panel_shown", open_count=len(ids))
+            return None
         from kernel_optional_work import headroom
 
         figures = headroom(runtime)

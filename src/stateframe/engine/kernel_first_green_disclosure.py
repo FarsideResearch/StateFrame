@@ -539,6 +539,13 @@ def carry_witness_reds(runtime: object, messages: object, *,
         )
         reds = (*mandatory, (focus.verdict, focus.block))
         blocks = list(dict.fromkeys(text for _, text in reds))
+    from kernel_finish_panel import apply as finish_panel
+
+    reds, blocks = finish_panel(runtime, reds, blocks)
+    from kernel_recent_commands import build as recent_commands
+
+    if recent := recent_commands(runtime):
+        blocks = [recent, *blocks]
     # Waiting returns can block completion. Name them even when active blocks
     # consume the soft note budget, without marking them delivered or using a slot.
     waiting_note = _held_note(waiting, []) if waiting else ""
@@ -606,6 +613,9 @@ def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRe
         return
     user_text = tuple(text for row in final_body["messages"] if row.get("role") == "user"
                       for text in _text_parts(row.get("content")))
+    from kernel_finish_panel import is_block as is_finish_panel, note_shown as note_finish_panel
+
+    note_finish_panel(runtime, journal, wire=wire, user_text=user_text, request_id=wire_request_id)
     reshow = producer.red_reshow_pending(runtime)
     pending = set(producer.pending_product_reds(runtime, scheduled=True))
     scheduled = None
@@ -654,6 +664,10 @@ def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRe
             producer.settle_red_reshow(runtime)
             return
     if len(delivered) == len(reds) and reshow:
+        if any(is_finish_panel(block) for _, block in reds):
+            # The panel is the reshow: it carries every open generated failure.
+            producer.settle_red_reshow(runtime)
+            return
         _, blocks = _grouped_reshow(producer, runtime)
         if blocks and all(any(block in text for text in user_text) for block in blocks):
             producer.settle_red_reshow(runtime)

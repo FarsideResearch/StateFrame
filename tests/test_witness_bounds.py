@@ -59,9 +59,9 @@ def rail(tmp_path, monkeypatch):
     def edit(relative, text):
         (tmp_path / relative).write_text(text, encoding="utf-8")
 
-    def refresh():
+    def refresh(continue_waiting=False):
         calls.clear()
-        execute_current(tmp_path, state, journal)
+        execute_current(tmp_path, state, journal, continue_waiting=continue_waiting)
         return sorted(ident for ident, _revision in calls)
 
     return SimpleNamespace(add=add, edit=edit, refresh=refresh, state=state, journal=journal,
@@ -187,3 +187,57 @@ def test_checkpointed_tree_snapshots_are_bounded():
     # A check whose tree was dropped is treated as affected and runs again.
     later = bounds.RevisionPlan(None, "sha256:next", {"bounded": state}, {"a.py": "now"}, (5, 0))
     assert later.unaffected("O0", "tests/_witness/test_W_O0.py") is False
+
+
+def test_with_the_finish_panel_a_first_run_is_free_and_known_failures_rerun_first(rail, monkeypatch):
+    monkeypatch.setenv(bounds.MAX_RUNS_ENV, "1")
+    monkeypatch.setattr("kernel_finish_panel.enabled", lambda: True)
+    rail.outcomes["O3"] = "product_red"
+    for ident, module in (("O1", "alpha"), ("O2", "beta"), ("O3", "gamma")):
+        rail.add(ident, module)
+    assert rail.refresh() == ["O1", "O2", "O3"]
+    assert rail.journal.of(bounds.EVENT)[-1]["skipped"] == {}
+    assert rail.refresh() == []
+    # A change to every module leaves one rerun: the known failure takes it.
+    rail.edit("conftest.py", "")
+    assert rail.refresh() == ["O3"]
+    assert rail.journal.of(bounds.EVENT)[-1]["skipped"] == {"O1": "run_cap", "O2": "run_cap"}
+
+
+def test_with_the_finish_panel_checks_left_by_the_time_limit_run_on_the_next_step(rail, monkeypatch):
+    monkeypatch.setenv(bounds.REVISION_BUDGET_ENV, "5")
+    monkeypatch.setattr("kernel_finish_panel.enabled", lambda: True)
+    now = [0.0]
+
+    class Clocked(bounds.RevisionPlan):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs, clock=lambda: now[0])
+
+        def note_run(self, ident, **kwargs):
+            super().note_run(ident, **kwargs)
+            now[0] += 6
+
+    monkeypatch.setattr(bounds, "RevisionPlan", Clocked)
+    rail.add("O1", "alpha")
+    rail.add("O2", "beta")
+    assert rail.refresh() == ["O1"]
+    # A restored step rebuilds the request it saved; only a new step goes on.
+    assert rail.refresh() == []
+    assert rail.refresh(continue_waiting=True) == ["O2"] and rail.refresh(continue_waiting=True) == []
+    assert set(_current(rail)) == {"O1", "O2"}
+
+
+def test_with_the_finish_panel_a_regressed_check_always_reruns(rail, monkeypatch):
+    monkeypatch.setenv(bounds.MAX_RUNS_ENV, "1")
+    monkeypatch.setattr("kernel_finish_panel.enabled", lambda: True)
+    rail.outcomes["O1"] = "product_red"
+    for ident, module in (("O1", "alpha"), ("O2", "beta"), ("O3", "gamma")):
+        rail.add(ident, module)
+    rail.refresh()
+    rail.outcomes["O2"] = "product_red"
+    rail.edit("sample/beta.py", "def value():\n    return 1\n")
+    assert rail.refresh() == ["O2"] and execution.regressed_receipts(rail.state)
+    rail.edit("conftest.py", "")
+    assert rail.refresh() == ["O1", "O2"]
+    assert {row.obligation_id for row in execution.open_product_reds(rail.state)} == {"O1", "O2"}
+    assert len(execution.regressed_receipts(rail.state)) == 2

@@ -755,6 +755,8 @@ def _prior_user_context(
         messages: Sequence[Mapping[str, object]], task_index: int,
         last_action_index: int, runtime: object = None,
 ) -> list[dict[str, object]]:
+    from kernel_recent_commands import shorten_old_note
+
     start = task_index + 1
     stop = last_action_index + 1
     candidates: list[tuple[dict[str, object], int]] = []
@@ -770,7 +772,7 @@ def _prior_user_context(
         # owner pins and makes historical host bytes part of the minimum.
         if _is_framefit5_engine_delivery_context(message):
             continue
-        content_value = message.get("content")
+        content_value = shorten_old_note(message, messages[index + 1:stop]).get("content")
         if not isinstance(content_value, str):
             try:
                 size = len(_json_text(content_value).encode("utf-8"))
@@ -1007,6 +1009,9 @@ def _opaque_actions(
                     "result_chars": len(result_text),
                     "result_sha256": _sha256(result_bytes),
                 })
+    from kernel_recent_commands import shorten_history
+
+    shorten_history(rows)
     return rows, ids
 
 

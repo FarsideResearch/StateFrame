@@ -27,14 +27,14 @@ ROOT = Path(__file__).resolve().parents[1]
 @lru_cache
 def _baseline_boundary():
     ref = "1bbb8ce"
-    path = f"{ref}:src/stateframe/engine/kernel_launch_identity_cost.py"
+    source_path = f"{ref}:src/stateframe/engine/kernel_launch_identity_cost.py"
     source = subprocess.run(
-        ["git", "show", path],
+        ["git", "show", source_path],
         cwd=ROOT, check=True, capture_output=True, text=True,
     ).stdout
     name = f"_stateframe_parent_provider_boundary_{ref}"
     module = ModuleType(name)
-    module.__file__ = path
+    module.__file__ = source_path
     sys.modules[name] = module
     exec(compile(source, module.__file__, "exec"), module.__dict__)
     return module

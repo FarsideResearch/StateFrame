@@ -1,4 +1,4 @@
-"""Compare provider request bytes with the releases preceding each opt-out."""
+"""Compare provider request bytes with the previous release while each feature is off in both."""
 import json
 import os
 import subprocess
@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.pinned_tree import pinned_tree
 from _stateframe_home import isolated_stateframe_home
 
@@ -118,15 +119,14 @@ def _cached_provider_hashes(tree, tmp_path_factory, profile, *, stable_wire=None
     if key not in _PROVIDER_HASH_CACHE:
         # With the allocator off, the current active profile still enables
         # independent newer features. Replay the predecessor's actual profile.
-        current = Path(__file__).resolve().parents[1]
         _PROVIDER_HASH_CACHE[key] = tuple(_provider_hashes(
             tree, tmp_path_factory.mktemp("off-provider-parity"), profile=profile,
-            hero_source_evidence="off" if tree == current else None, stable_wire=stable_wire))
+            hero_source_evidence="off", stable_wire=stable_wire))
     return _PROVIDER_HASH_CACHE[key]
 
 
 def allocator_off_wires(tmp_path_factory, *, stable_wire=None):
-    base = pinned_tree("56af0dc6d6c7b632808070e137b9d95f66db882e", tmp_path_factory)
+    base = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     current = Path(__file__).resolve().parents[1]
     profile = base / "src/stateframe/profiles/r2hc3.json"
     return (_cached_provider_hashes(base, tmp_path_factory, profile, stable_wire=stable_wire),
@@ -140,12 +140,12 @@ def test_off_provider_bytes_match_release_before_allocator(tmp_path, tmp_path_fa
 
 @pytest.mark.host_sandbox
 def test_hero_source_evidence_off_matches_public_release_provider_bytes(tmp_path, tmp_path_factory):
-    base = pinned_tree("1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e", tmp_path_factory)
+    base = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     current = Path(__file__).resolve().parents[1]
-    # Hold the public profile and the allocator constant while isolating the
-    # new default. The predecessor predates the HERO switch.
+    # Hold the public profile and the allocator constant. HERO source evidence is off on both sides.
     profile = base / "src/stateframe/profiles/r2hc3.json"
-    release_hashes = _provider_hashes(base, tmp_path / "base", allocator="on", profile=profile)
+    release_hashes = _provider_hashes(base, tmp_path / "base", allocator="on",
+                                      hero_source_evidence="off", profile=profile)
     current_hashes = _provider_hashes(current, tmp_path / "current", allocator="on",
                                       hero_source_evidence="off", profile=profile)
     assert len(release_hashes) == 4
@@ -171,5 +171,5 @@ def test_off_parity_direct_callers_share_trace_results(tmp_path, monkeypatch):
         test_off_provider_bytes_match_release_before_allocator(tmp_path, factory)
     assert allocator_off_wires(factory, stable_wire="on") == (("trace-sha256",), ("trace-sha256",))
     profile = reference / "src/stateframe/profiles/r2hc3.json"
-    assert calls == [(reference, profile, None, None), (current, profile, "off", None),
-                     (reference, profile, None, "on"), (current, profile, "off", "on")]
+    assert calls == [(reference, profile, "off", None), (current, profile, "off", None),
+                     (reference, profile, "off", "on"), (current, profile, "off", "on")]

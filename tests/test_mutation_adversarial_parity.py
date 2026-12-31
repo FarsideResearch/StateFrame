@@ -464,7 +464,6 @@ def test_mutation_l0_request_bytes_match_pinned_releases(
     for label, checkout, profile, mutation in (
         ("historical", baseline_tree, None, None),
         ("historical-shared", baseline_tree, shared_profile, None),
-        ("published", published_tree, shared_profile, None),
         ("adjacent", adjacent_tree, shared_profile, mutation_value),
         ("current", CURRENT, shared_profile, mutation_value),
     ):
@@ -481,9 +480,8 @@ def test_mutation_l0_request_bytes_match_pinned_releases(
         shutil.rmtree(repo)
 
     _assert_request_bytes(requests["historical"], requests["historical-shared"], "0.8.20 original/shared profile")
-    _assert_adjacent_requests(requests["published"], requests["adjacent"], EXAMPLES[example])
-    _assert_request_bytes(requests["adjacent"], requests["current"], "0.12.9/0.12.10 shared profile")
-    for label in ("historical-shared", "published", "adjacent", "current"):
+    _assert_request_bytes(requests["adjacent"], requests["current"], "adjacent release/current shared profile")
+    for label in ("historical-shared", "adjacent", "current"):
         assert effects[label] == effects["historical"], label
     mutate_leftovers.sweep_and_assert(mutation_root)
 
@@ -706,7 +704,6 @@ def test_mutation_l0_resume_selection_matches_pinned_releases(
     for label, checkout, profile, mutation in (
         ("historical", baseline_tree, None, None),
         ("historical-shared", baseline_tree, shared_profile, None),
-        ("published", published_tree, shared_profile, None),
         ("adjacent", adjacent_tree, shared_profile, mutation_value),
         ("current", CURRENT, shared_profile, mutation_value),
     ):
@@ -738,11 +735,8 @@ def test_mutation_l0_resume_selection_matches_pinned_releases(
     for index, phase in enumerate(("interrupted prefix", "complete replay")):
         _assert_request_bytes(requests["historical"][index], requests["historical-shared"][index],
                               f"0.8.20 original/shared profile {phase}")
-        public = requests["published"][index]
-        projected = [_resume_front_door_request(public[0], EXAMPLES["discount_bug"]), *public[1:]]
-        _assert_request_bytes(projected, requests["adjacent"][index], f"0.12.8/0.12.9 {phase}")
         _assert_request_bytes(requests["adjacent"][index], requests["current"][index],
-                              f"0.12.9/0.12.10 {phase}")
-    for label in ("historical-shared", "published", "adjacent", "current"):
+                              f"adjacent release/current {phase}")
+    for label in ("historical-shared", "adjacent", "current"):
         assert effects[label] == effects["historical"], label
     mutate_leftovers.sweep_and_assert(mutation_root)

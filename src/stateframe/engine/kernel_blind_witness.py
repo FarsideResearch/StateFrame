@@ -53,8 +53,10 @@ except ImportError:  # package imports outside the engine's normal sys.path wiri
 
 try:
     import kernel_check_validator as _check_validator
+    import kernel_red_review as _red_review
 except ImportError:  # package imports outside the engine's normal sys.path wiring
     from . import kernel_check_validator as _check_validator
+    from . import kernel_red_review as _red_review
 
 try:
     from kernel_optional_work import is_budget_refusal as _is_budget_refusal
@@ -2047,7 +2049,8 @@ def author_witnesses(
                     getattr(journal, "emit", None), obligation_id, missing_reason)
                 continue
             original_source = source
-            if validator is not None and not recovered:
+            # A check reviewed at its first failure (kernel_red_review) is written unreviewed.
+            if validator is not None and not recovered and not _red_review.enabled():
                 source = _validated_witness_source(
                     validator, obligation_id, record, source, spec_text=spec_text, root=root,
                     api=api, call=call, window=window, cap=cap, journal=journal)
@@ -2544,8 +2547,10 @@ def witness_paths(state: object) -> dict[str, str]:
 def _authored_collection_path(
     root: Path, relative: str, record: object,
 ) -> str | None:
+    # A withdrawn check keeps its file, which must stay out of the project's own test run.
     if (not isinstance(record, Mapping)
-            or record.get("status") not in ("authored", "dropped_capacity")):
+            or (record.get("status") not in ("authored", "dropped_capacity")
+                and record.get("host_fault") != RETIRED_HOST_FAULT)):
         return None
     target = root / relative
     return _owned_witness_path(root, target.parent, target, relative, record)

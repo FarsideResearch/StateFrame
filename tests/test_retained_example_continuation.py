@@ -12,6 +12,7 @@ import kernel_continuation_restart as restart
 import kernel_retained_example as example
 import kernel_wire_delivery as carrier
 import pytest
+from _journal_reason_log import fresh_reason_log  # noqa: F401
 from kernel_continuation_journal import ContinuationJournal
 from kernel_measurement import digest
 from kernel_pilot import ACTIVE_RUNTIME, ParentMeter
@@ -29,6 +30,8 @@ from test_retained_example import (
     completion,
 )
 
+# A refusal that an earlier test left in the process-wide problem list would be written into these journals when they close.
+pytestmark = pytest.mark.usefixtures("fresh_reason_log")
 _MESSAGES = [{"role": "user", "content": "Keep the formatting contract."}]
 
 
