@@ -323,12 +323,14 @@ def _recorded_blocks(document: object, default: Mapping[str, object]) -> dict[st
 
 def resolve(default: Mapping[str, object], *, cli: list[str] | None = None, file: Path | None = None,
             profile: object = None, environ: Mapping[str, str] | None = None,
-            recorded: object = None, recorded_default: Mapping[str, object] | None = None) -> RouteTable:
+            recorded: object = None, recorded_default: Mapping[str, object] | None = None,
+            ambient: bool = True) -> RouteTable:
+    """``ambient=False`` leaves out the user's routes file and environment settings of today."""
     environ = os.environ if environ is None else environ
     layers = (("recorded", _recorded_blocks(recorded, recorded_default or default) if recorded is not None else {}),
               ("profile", _blocks({} if profile is None else profile, "profile routes")),
-              ("file", load_file(routes_path(file, environ))),
-              ("env", _env_blocks(environ)), ("cli", _cli_blocks(cli or [])))
+              ("file", load_file(routes_path(file, environ)) if ambient else {}),
+              ("env", _env_blocks(environ) if ambient else {}), ("cli", _cli_blocks(cli or [])))
     names = list(ROLES)
     names.extend(sorted({role for _, layer in layers for role in layer if role.startswith("unit.")}))
     roles: dict[str, dict[str, object]] = {}

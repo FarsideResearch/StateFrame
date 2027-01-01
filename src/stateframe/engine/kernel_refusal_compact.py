@@ -1335,8 +1335,12 @@ def _outgoing_task_text(messages: Sequence[Mapping[str, object]]) -> str | None:
 
 def append_evidence_pin(runtime: object, messages: Sequence[dict], tools: object, *,
                         frame: Mapping[str, object] | None = None,
-                        request_id: str | None = None) -> tuple[list[dict], str]:
-    """Place the evidence pin after the owner-selected menu and before hashing."""
+                        request_id: str | None = None,
+                        conversation: Sequence[Mapping[str, object]] | None = None) -> tuple[list[dict], str]:
+    """Place the evidence pin after the owner-selected menu and before hashing.
+
+    ``conversation`` is the list from which the final request takes its tool exchange.
+    """
     try:
         from kernel_stateframe_frame_continuity import (
             evidence_pin_mismatch_fields, mode as continuity_mode,
@@ -1387,6 +1391,14 @@ def append_evidence_pin(runtime: object, messages: Sequence[dict], tools: object
         panel = render_evidence_pin(
             runtime, tools, frame=frame, include_framefit_journal=False,
             task_text=task_text)
+    if getattr(getattr(runtime, "step_ledger", None), "records", None):
+        try:
+            from kernel_unshown_results import add_results
+            panel = add_results(panel, runtime, result, end=EVIDENCE_END, max_bytes=EVIDENCE_MAX_BYTES,
+                                conversation=conversation)
+        except Exception as error:  # noqa: BLE001 - these lines are extra; the block stands without them
+            from kernel_harden8 import record_failure
+            record_failure(runtime, "unshown_results.add", error, authority=False, disposition="degrade")
     if not deduplicate_clauses:
         _remove_evidence_pin_blocks(result, preserve_stateframe=preserve_stateframe)
     typed_pin_handled = (
@@ -1433,6 +1445,7 @@ def ensure_final_evidence_pin(
         if owner_block is None or owner_block.get("request_id") != request_id:
             result, panel = append_evidence_pin(
                 runtime, messages, tools, frame=frame, request_id=request_id,
+                conversation=getattr(getattr(runtime, "_active_capture", None), "_framefit5_semantic_messages", None),
             )
             if not panel:
                 raise RuntimeError("current request evidence pin was not delivered")

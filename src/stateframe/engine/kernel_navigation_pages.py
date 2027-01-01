@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from functools import wraps
 from itertools import islice
@@ -147,6 +147,16 @@ def page_size(args: object, *, default: int = DEFAULT_PAGE_SIZE) -> int:
     return _bounded_int(value, default)
 
 
+def _shown_scope(root: Path, scope: object) -> str:
+    """The folder as seen from the project, like the paths of hits. A caller may pass a host path."""
+    shown = str(scope or ".")
+    if os.path.isabs(shown):
+        with suppress(ValueError):
+            return _escape_search_name(Path(os.path.realpath(shown)).relative_to(root).as_posix())
+        return "(outside the project)"
+    return _escape_search_name(shown)
+
+
 def _rooted(root: Path, scope: object, *, journal: object = None) -> Path:
     if scope not in (None, "", ".") and is_display_only_path(str(scope)):
         raise ValueError("navigation scope must be inside the repository root")
@@ -157,9 +167,9 @@ def _rooted(root: Path, scope: object, *, journal: object = None) -> Path:
         raise ValueError("navigation scope must be inside the repository root")
     if not resolved.exists():
         if _workspace_truth.enabled():
-            fact = _workspace_truth.exists(root, str(scope or root), journal=journal)
+            fact = _workspace_truth.exists(root, _shown_scope(root, scope), journal=journal)
             raise FileNotFoundError(_workspace_truth.render_fact(fact))
-        raise FileNotFoundError(f"scope does not exist: {scope or root}")
+        raise FileNotFoundError(f"scope does not exist: {_shown_scope(root, scope)}")
     return resolved
 
 
@@ -1278,7 +1288,7 @@ def search_repository(root: Path, pattern: str, scope: object = None, *,
         # Search evidence is limited to this query and scope. In particular,
         # literal alternation-looking text says nothing about either symbol.
         summary = (f"No hits for {normalized_mode} search: pattern={query!r} "
-                   f"scope={metadata['scope']!r}")
+                   f"scope={_shown_scope(root, scope)!r}")
         if file_glob:
             summary += f" file_glob={file_glob!r}"
         summary += "."

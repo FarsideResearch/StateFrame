@@ -165,7 +165,7 @@ Chat keeps a record of files changed during the session. You can refer back to t
 
 When you ask a follow-up in chat, StateFrame reports whether project tests passed on the last change kept in the session. A file check alone cannot establish that the tests passed.
 
-When StateFrame verifies a successful foreground shell inspection, its output stays in the tool reply. If an earlier action was refused, the [history the model sees](docs/guide/running.md#foreground-shell-evidence) can still show that refusal.
+When StateFrame verifies a successful foreground shell inspection, its output stays in the tool reply. If an earlier action was refused, the [history the model sees](docs/guide/running.md#foreground-shell-evidence) can still show that refusal. If one reply holds several calls, the next request also lists the output of the earlier commands, searches, folder listings and failed checks, shortened when it is long.
 
 Runs save checkpoints by default, so an interrupted run resumes from where it stopped, with or without the shell. Runs with hooks, per-step models or `--edit-scope widen` resume by replaying the recorded exchanges instead of restoring a checkpoint. To skip checkpoints and their disk use, set `STATEFRAME_CHECKPOINT=off`; see [Checkpoint settings](#checkpoint-settings).
 

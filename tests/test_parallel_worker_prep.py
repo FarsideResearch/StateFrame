@@ -49,10 +49,10 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.65"
-_OFF_RELEASE_COMMIT = "dda583527dffba12ddbe351e1bd1bd20ca85a6b1"  # StateFrame 0.12.65
+_OFF_RELEASE_VERSION = "0.12.66"
+_OFF_RELEASE_COMMIT = "42f69c28b2f9edb6ade7df5287346f998e03e1eb"  # StateFrame 0.12.66
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_dda58352"
+_OFF_WIRE_FIXTURE = "off_wire_main_42f69c28"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
@@ -62,9 +62,13 @@ _INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = ()
 
 # Intended run-spec changes since the pinned release, applied to the released spec only when it is
 # compared with the candidate's. A "removed" row drops the named keys wherever they occur in the
-# released spec. Each row names its commit and must match at least once; clear the list
+# released spec. An "added" row gives the exact value of each new top-level key, which the released
+# spec must not have. Each row names its commit and must match at least once; clear the list
 # whenever the pin moves to a newer release.
-_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str]], ...] = ()
+_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str] | dict[str, object]], ...] = (
+    # Names of the size settings that came from the shell; this comparison sets none of them.
+    ("StateFrame 0.12.67 settings kept on resume", "added", {"shell_settings": []}),
+)
 
 
 def _apply_intended_spec_changes(released: dict) -> dict:
@@ -85,6 +89,10 @@ def _apply_intended_spec_changes(released: dict) -> dict:
         return out
 
     result = walk(released)
+    for commit, kind, keys in _INTENDED_SPEC_CHANGES:
+        if kind == "added" and not set(keys) & set(released):
+            result.update(keys)
+            used[commit] += 1
     stale = sorted(commit for commit, count in used.items() if not count)
     assert not stale, f"intended run-spec change rows never matched: {stale}"
     assert isinstance(result, dict)
@@ -1956,8 +1964,9 @@ def test_parallel_off_keeps_main_run_spec_keys_and_child_env(tmp_path, monkeypat
         "custom_executables", "environment", "environment_sources", "prompt_cache_slot", "test_cmd",
         "run_identity_seed", "repo", "in_place", "skills", "skills_digest",
         "check_cmd", "check_source", "runner_kind", "protected_test_globs", "protect_tests",
-        "best_checkpoint", "original_test_hashes", "reasoning_budget", "reasoning_budgets",
+        "best_checkpoint", "original_test_hashes", "reasoning_budget", "reasoning_budgets", "shell_settings",
     }
+    assert spec["shell_settings"] == []
     assert spec["original_test_hashes"] == {
         "test_sample.py": hashlib.sha256((run / "parent/test_sample.py").read_bytes()).hexdigest()
     }
@@ -2545,3 +2554,9 @@ def test_intended_spec_changes_apply_to_released_side_and_refuse_stale_rows(monk
     assert released == {"settings": {"obsolete": 4, "retained": 1}}
     with pytest.raises(AssertionError, match="fixture-spec"):
         _apply_intended_spec_changes({"settings": {"retained": 1}})
+
+    monkeypatch.setattr(module, "_INTENDED_SPEC_CHANGES", (("fixture-added", "added", {"new_key": []}),))
+    assert _apply_intended_spec_changes(released) == {**released, "new_key": []}
+    assert "new_key" not in released
+    with pytest.raises(AssertionError, match="fixture-added"):
+        _apply_intended_spec_changes({"new_key": ["set by the release"]})

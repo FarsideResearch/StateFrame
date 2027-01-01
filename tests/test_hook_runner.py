@@ -153,6 +153,8 @@ def test_no_hooks_prepare_has_no_hook_spec_or_files(tmp_path):
         # Since 0.12.1 every run records each winning reasoning budget and its source.
         "reasoning_budget", "reasoning_budgets",
         "original_test_hashes",
+        # Since 0.12.67 every new run names the size settings that came from the shell, for a later resume.
+        "shell_settings",
     }
     assert spec["original_test_hashes"] == {
         "tests/test_sample.py": hashlib.sha256((run / "parent/tests/test_sample.py").read_bytes()).hexdigest()

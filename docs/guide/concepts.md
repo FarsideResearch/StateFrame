@@ -10,7 +10,7 @@ A chat agent resends the whole conversation every turn, so the prompt grows with
 2. the tool definitions,
 3. the task,
 4. a **typed state frame**: named sections holding what the task needs right now (current check results, the files and code in play, what each recent action did, what is still owed),
-5. the **newest exchange**: the model's last action and its result.
+5. the **newest exchange**: the model's last action and its result. If one reply held several calls, the output of the earlier ones is listed in the evidence block.
 
 Older turns are not sent. Their content already lives in the typed state, and the full record stays in the run directory, where `stateframe inspect` shows it.
 

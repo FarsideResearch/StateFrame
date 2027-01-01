@@ -253,7 +253,7 @@ def snapshot_run(consumer, wire, run_dir, source):
 
 
 # The settings that this release adds to the hosted profile. Update with each release; empty when it adds none.
-ADDED_SETTINGS = {"STATEFRAME_CHECK_VALIDATOR_TIMING", "STATEFRAME_FINISH_PANEL", "STATEFRAME_RECENT_COMMANDS"}
+ADDED_SETTINGS: set[str] = set()
 
 
 def without_added_settings(current, prior):

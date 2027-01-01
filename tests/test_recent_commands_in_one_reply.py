@@ -25,11 +25,11 @@ pytestmark = pytest.mark.host_sandbox
 FIRST, SECOND = shell("echo first-$((40+2))"), shell("echo second-$((40+2))")
 
 
-@pytest.mark.parametrize("calls,in_block", [
+@pytest.mark.parametrize("calls,in_lines", [
     ((FIRST, SECOND, LAST_READ), ["first-42", "second-42"]),
     ((FIRST, LAST_READ, SECOND), ["first-42"]),  # the last call keeps its own tool message
 ], ids=["read_last", "command_last"])
-def test_each_command_of_a_reply_is_shown_once_in_the_next_request(tmp_path, profile, calls, in_block):  # noqa: F811
+def test_each_command_of_a_reply_is_shown_once_in_the_next_request(tmp_path, profile, calls, in_lines):  # noqa: F811
     if profile == profiles.LOCAL:  # the local profile ships with the setting off
         settings = {**profiles.load(profiles.LOCAL), SWITCH: "on"}
         profile = tmp_path / "profile.json"
@@ -38,7 +38,10 @@ def test_each_command_of_a_reply_is_shown_once_in_the_next_request(tmp_path, pro
                     steps=[READS, batch(*calls), LAST_READ, LAST_READ])
     requests = [json.dumps(request["messages"]) for request in run(plan, tmp_path / "case").request_json]
     after, later = requests[2:4]
-    block = after.partition(HEADER)[2].partition(FOOTER)[0]
-    assert [word for word in ("first-42", "second-42") if word in block] == in_block
+    lines = after.partition("call_result=")[2].partition("[/EVIDENCEPIN]")[0]
+    assert [word for word in ("first-42", "second-42") if word in lines] == in_lines
+    # Once a newer reply exists, the block of recent commands takes over.
+    block = later.partition(HEADER)[2].partition(FOOTER)[0]
+    assert "first-42" in block and "second-42" in block
     for word in ("first-42", "second-42"):
         assert (after.count(word), later.count(word)) == (1, 1), word

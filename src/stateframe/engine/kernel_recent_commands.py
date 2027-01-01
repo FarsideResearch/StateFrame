@@ -79,6 +79,12 @@ def _last_reply(messages: Sequence[object]) -> list[tuple[str, str]]:
     return []
 
 
+def _reply_of(ident: str) -> str:
+    """The part that the calls of one reply share: their ids are ``native_<reply>_<number>``."""
+    reply, _, number = ident.rpartition("_")
+    return reply if reply.startswith("native_") and number.isdecimal() else ident
+
+
 def note(runtime: object, messages: Sequence[object]) -> None:
     """Record the newest reply's commands if the files are as they were before it. Called once per step."""
     state = getattr(runtime, "_blind_witness_state", None)
@@ -183,10 +189,13 @@ def build(runtime: object) -> str:
     except ToolTapeError:
         return ""
     newest = set(held["newest"])
+    # The evidence block carries results of the newest reply (``kernel_unshown_results``). The ids that it
+    # took count for that reply only: it is written again for every request.
+    reply = {_reply_of(ident) for ident in newest}
+    elsewhere = newest | {ident for ident in getattr(runtime, "_call_result_ids", ()) if _reply_of(ident) in reply}
     kept: list[str] = []
     left = TOTAL_BYTES
-    # Newest first while the budget lasts. The newest call's own result is in its tool message; earlier
-    # calls of the same reply are stored as exchanges of their own, so their results belong here.
+    # Newest first while the budget lasts. The newest call's own result is in its tool message.
     # An equal command with an equal result stands once, at its newest place.
     seen: set[tuple[str, str, str]] = set()
     for ident in reversed(held["ids"]):
@@ -194,7 +203,7 @@ def build(runtime: object) -> str:
         if result is None or result in seen:
             continue
         seen.add(result)
-        if ident in newest:
+        if ident in elsewhere:
             continue
         text = _entry(*result)
         left -= len(text.encode("utf-8")) + 1

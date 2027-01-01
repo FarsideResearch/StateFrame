@@ -17,7 +17,9 @@ from _journal import journal_events, write_journal_bytes
 from _resume_fixture import SEED, lock_held_elsewhere, stopped_run, tree
 
 from stateframe import cli, run_capsule, run_continuation, runner
+from stateframe.endpoint import Endpoint
 from stateframe.engine import kernel_run_capsule as codec
+from stateframe.engine.kernel_tool_settings import ToolSettings
 from stateframe.resume import ENGINE_LOCK, ResumeRefused
 
 OTHER = {"shipped_hash": "0" * 64}
@@ -138,13 +140,74 @@ def test_runs_with_state_a_capsule_cannot_carry_are_refused(tmp_path, change, co
     assert f"[{code}]" in refused(stopped_run(tmp_path, engine_source=OTHER, **change))
 
 
-def test_an_unfinished_command_is_refused(run):
+@pytest.mark.parametrize("tool, reach, allowed", [
+    ("shell", "local", True), ("git", "observation", True), ("shell", "external", None),
+    ("parallel", "local", False), ("mutate", "observation", False)])
+def test_a_call_that_was_cut_off_blocks_only_when_it_can_reach_outside_the_run(run, tool, reach, allowed):
+    """A command killed inside the sandbox changed at most the run's own copy, and that copy is not taken over."""
     from stateframe.engine.kernel_tool_tape import ToolTape
 
-    ToolTape(run).intent(call_id="call_1", tool="shell", args={}, replay_class="local",
+    capture(run, 1, {"app.py": b"VALUE = 3\n"})
+    ToolTape(run).intent(call_id="call_1", tool=tool, args={}, replay_class=reach,
                          capability_digest="0" * 64, definition_digest="0" * 64,
                          env_identity="0" * 64, pre_manifest_digest="0" * 64)
-    assert "may or may not have happened" in refused(run)
+    if allowed is not True:
+        message = refused(run)
+        assert "may or may not have happened" in message
+        assert ("shell (call_1)" in message and "--replay-external" in message and str(run) in message) is (allowed is None)
+    if allowed is False:
+        assert "may or may not have happened" in refused(run, replay_external=True)
+        return
+    capsule = derive(run, replay_external=allowed is None)
+    assert capsule.unfinished and "last_step_was_interrupted" in capsule.session_context
+    assert capsule.files == {"app.py": b"VALUE = 3\n"}
+    facts = json.loads(capsule.session_context.partition("SESSION FACTS:\n")[2])
+    assert "outside_operations_already_run" not in facts
+    assert (facts.get("outside_operations_that_may_have_happened") or {}).get("calls") == (
+        ["shell (call_1)"] if allowed is None else None)
+
+
+def cut_off(run: Path, call: str, tool: str = "shell", reach: str = "local", *, definition: str | None = None, **args):
+    from stateframe.engine.kernel_tool_tape import ToolTape
+
+    ToolTape(run).intent(call_id=call, tool=tool, args=args, replay_class=reach, capability_digest="0" * 64,
+                         definition_digest=definition, env_identity="0" * 64, pre_manifest_digest="0" * 64)
+
+
+def outside_calls(context: str) -> tuple[list[str], list[str]]:
+    facts = json.loads(context.partition("SESSION FACTS:\n")[2])
+    return (facts.get("outside_operations_already_run", []),
+            facts.get("outside_operations_that_may_have_happened", {}).get("calls", []))
+
+
+def test_only_the_outside_call_of_several_cut_off_ones_is_named(tmp_path):
+    run = stopped_run(tmp_path, engine_source=OTHER, tool_settings=ToolSettings().as_dict())
+    cut_off(run, "inside")
+    cut_off(run, "outside", reach="external", command="curl -H 'Key: secret-1' x")
+    message = refused(run)
+    assert "shell (outside)" in message and "(inside)" not in message
+    assert str(run / "tool-tape.jsonl") in message and "secret-1" not in message
+    assert outside_calls(derive(run, replay_external=True).session_context) == ([], ["shell (outside)"])
+
+
+@pytest.mark.parametrize("network, asks", [("full", True), ("loopback", False)])
+def test_a_background_command_with_full_network_can_act_outside(tmp_path, network, asks):
+    run = stopped_run(tmp_path, engine_source=OTHER, tool_settings=ToolSettings(shell_network=network).as_dict())
+    cut_off(run, "job", reach="observation", command="serve", background=True)
+    if asks:
+        assert "shell (job)" in refused(run)
+    assert outside_calls(derive(run, replay_external=asks).session_context) == ([], ["shell (job)"] if asks else [])
+
+
+def test_outside_calls_are_known_through_every_continuation(tmp_path):
+    """The run in between stopped before its first request, so nothing else would tell the next one."""
+    calls = [{"call_id": "sent", "tool": "send_mail"}, {"call_id": "cut", "tool": "shell", "uncertain": True}]
+    run = stopped_run(tmp_path, engine_source=OTHER, continued_from={
+        "run": "earlier", "turns_used": 1, "max_turns": 9, "outside_calls": [*calls, "damaged", {"tool": 3}]})
+    journal(run, {"kind": "run_capsule_restored"})
+    capsule = derive(run)
+    assert outside_calls(capsule.session_context) == (["send_mail (sent)"], ["shell (cut)"])
+    assert capsule.outside_calls == calls
 
 
 def test_a_running_engine_is_refused(run):
@@ -270,6 +333,210 @@ def test_the_time_that_was_left_is_the_time_the_continuation_gets(run, monkeypat
     with pytest.raises(ResumeRefused, match="TIME_LIMIT"):
         started(run, monkeypatch)
     assert started(run, monkeypatch, timeout_s=90).timeout_s == 90
+
+
+def shell_at_start(run: Path, monkeypatch, server: str | None = None) -> tuple[object, dict[str, str], str]:
+    """The continuation's options, the shell settings it starts under, and what it printed."""
+    from stateframe import run_continuation
+
+    seen, lines = [], []
+    monkeypatch.setattr(run_continuation.runner, "run",
+                        lambda options, printer: seen.append((options, dict(os.environ))) or {})
+    before = dict(os.environ)
+    run_continuation.start(derive(run), endpoint=server and Endpoint.from_args(server, "m", None), model=None, timeout_s=None, printer=lines.append)
+    assert dict(os.environ) == before, "the caller's shell is given back"
+    return (*seen[0], "\n".join(map(str, lines)))
+
+
+def test_settings_from_the_first_shell_are_kept_and_todays_are_not_used(tmp_path, monkeypatch):
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={
+        "STATEFRAME_CONTEXT_TOKENS": "32768", "STATEFRAME_EXEC_RPC_SECONDS": "90", "STATEFRAME_STRICT_TOOLS": "on",
+        "STATEFRAME_ZERO_PROGRESS_NUDGE_STEP": "7", "STATEFRAME_VIEW": "operational"}, environment_sources={
+        "STATEFRAME_CONTEXT_TOKENS": "profile:r2hc3", "STATEFRAME_VIEW": "profile:r2hc3",
+        "STATEFRAME_ZERO_PROGRESS_NUDGE_STEP": "ambient:STATEFRAME_ZERO_PROGRESS_NUDGE_STEP"})
+    monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", "131072")
+    monkeypatch.setenv("STATEFRAME_PROMPT_BUDGET", "9000")
+    monkeypatch.setenv("STATEFRAME_ENDPOINT", "http://127.0.0.1:9/v1")
+    _, shell, printed = shell_at_start(run, monkeypatch)
+    assert shell["STATEFRAME_CONTEXT_TOKENS"] == "32768" and "STATEFRAME_PROMPT_BUDGET" not in shell
+    assert shell["STATEFRAME_EXEC_RPC_SECONDS"] == "90" and shell["STATEFRAME_ZERO_PROGRESS_NUDGE_STEP"] == "7"
+    assert "STATEFRAME_VIEW" not in shell, "a value of the profile is not one of the user"
+    assert shell["STATEFRAME_ENDPOINT"] == "http://127.0.0.1:9/v1", "where the server is today"
+    assert "not used from your shell: STATEFRAME_CONTEXT_TOKENS, STATEFRAME_PROMPT_BUDGET" in printed
+    # Names only: a value can hold a credential, and a printed line can end up in a log.
+    assert not [value for value in ("131072", "9000", "32768") if value in printed]
+
+
+def test_the_size_the_user_asked_for_is_kept_when_the_provider_limited_it(tmp_path, monkeypatch):
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={
+        "STATEFRAME_CONTEXT_TOKENS": "16000", "STATEFRAME_PROMPT_BUDGET": "8000"},
+        provider_context={"effective": 16000, "operator_sizing": {"STATEFRAME_CONTEXT_TOKENS": "32768"}})
+    shell = shell_at_start(run, monkeypatch)[1]
+    assert shell["STATEFRAME_CONTEXT_TOKENS"] == "32768" and "STATEFRAME_PROMPT_BUDGET" not in shell
+
+
+def test_chosen_budgets_slot_target_log_level_and_source_tree_are_kept(tmp_path, monkeypatch):
+    budgets = {"reasoning_budget_tokens": {"source": "cli", "value": 1024, "conflicts": []},
+               "plain_reasoning_budget_tokens": {"source": "env", "value": 64, "conflicts": []},
+               "spec_reasoning_budget_tokens": {"source": "profile", "value": 5, "conflicts": []},
+               "summary_reasoning_budget_tokens": {"source": "default", "value": None, "conflicts": []}}
+    run = stopped_run(tmp_path, engine_source=OTHER, reasoning_budgets=budgets, allow_source_tree=True,
+                      prompt_cache_slot={"slot": 3, "selection": "explicit"},
+                      environment={"STATEFRAME_LOG_LEVEL": "debug"},
+                      environment_sources={"STATEFRAME_LOG_LEVEL": "cli:--log-level"})
+    spec = json.loads((run / "spec.json").read_text())
+    spec["public_row"]["named_target_path"] = "app.py"
+    (run / "spec.json").write_text(json.dumps(spec))
+    options = shell_at_start(run, monkeypatch)[0]
+    assert options.reasoning_budget_tokens == 1024
+    assert options._reasoning_budget_flags == {"--plain-reasoning-budget-tokens": 64}
+    assert (options.slot, options.target, options.log_level, options.allow_source_tree) == (3, "app.py", "debug", True)
+    # A slot number means nothing on another server.
+    from stateframe import run_continuation
+    moved = Endpoint.from_args("http://127.0.0.1:9/v1", "m", None)
+    assert run_continuation._options(derive(run), moved, None).slot is None
+
+
+def test_the_model_is_told_that_the_earlier_shell_is_gone(tmp_path, run):
+    assert "installed packages, variables, working directory and background jobs" in derive(run).session_context
+    off = stopped_run(tmp_path / "off", engine_source=OTHER, tool_settings=ToolSettings(shell="off").as_dict())
+    assert "background jobs" not in derive(off).session_context
+
+
+SMALL, LARGE = 16_384, 65_536
+
+
+@pytest.mark.parametrize("today,moved,slot,size", [
+    ("16384", True, None, "16384"),    # another server with smaller slots
+    ("16384", False, SMALL, "16384"),  # the same server, restarted with smaller slots
+    ("16384", False, LARGE, "65536"),  # the server still has room for the recorded size
+    (None, True, SMALL, "65536")])     # nothing said today: the start then names the setting to use
+def test_a_smaller_server_can_be_used(tmp_path, monkeypatch, today, moved, slot, size):
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={
+        "STATEFRAME_CONTEXT_TOKENS": "65536", "STATEFRAME_HERO_OUTPUT_TOKENS": "30000"}, configuration={
+        "environment": {"STATEFRAME_CONTEXT_TOKENS": "65536", "STATEFRAME_VIEW": "operational"}})
+    monkeypatch.setattr(Endpoint, "get_slots", lambda *_, **__: slot and [{"n_ctx": slot}])
+    if today:
+        monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", today)
+    options, shell, printed = shell_at_start(run, monkeypatch, "http://127.0.0.1:9/v1" if moved else None)
+    assert shell["STATEFRAME_CONTEXT_TOKENS"] == size
+    fits = size == "16384"
+    assert ("STATEFRAME_HERO_OUTPUT_TOKENS" in shell) is not fits, "the sizes are taken together"
+    assert ("so these come from your shell: STATEFRAME_CONTEXT_TOKENS" in printed) is fits
+    assert ("are left out: STATEFRAME_HERO_OUTPUT_TOKENS" in printed) is fits
+    assert options._configuration["environment"] == {
+        "STATEFRAME_VIEW": "operational", **({} if fits else {"STATEFRAME_CONTEXT_TOKENS": "65536"})}
+
+
+def resumed(run: Path, monkeypatch, **options) -> tuple[object, dict[str, str], str]:
+    """The same as shell_at_start, but through resume itself, which applies a recorded settings file first."""
+    seen, lines = [], []
+    monkeypatch.setattr(runner, "run", lambda options, printer: seen.append((options, dict(os.environ))) or {})
+    before = dict(os.environ)
+    runner.resume_run(run, printer=lines.append, **options)
+    assert dict(os.environ) == before
+    return (*seen[0], "\n".join(map(str, lines)))
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["file names a size", "file names none"])
+@pytest.mark.parametrize("server", ["http://127.0.0.1:9/v1", None], ids=["moved", "restarted"])
+def test_a_smaller_server_can_be_used_by_a_run_with_a_settings_file(tmp_path, monkeypatch, named, server):
+    size = {"STATEFRAME_CONTEXT_TOKENS": "65536"} if named else {}
+    record = {"files": {}, "environment": {**size, "STATEFRAME_VIEW": "operational"},
+              "unset": [] if named else ["STATEFRAME_CONTEXT_TOKENS"]}
+    run = stopped_run(tmp_path, engine_source=OTHER, environment=size, configuration=record)
+    monkeypatch.setattr(Endpoint, "get_slots", lambda *_, **__: [{"n_ctx": SMALL}])
+    monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", "16384")
+    options, shell, printed = resumed(run, monkeypatch, endpoint_url=server)
+    assert shell["STATEFRAME_CONTEXT_TOKENS"] == "16384" and "come from your shell: STATEFRAME_CONTEXT_TOKENS" in printed
+    assert "not used from your shell" not in printed
+    assert options._configuration["environment"] == {"STATEFRAME_VIEW": "operational"}
+
+
+@pytest.mark.parametrize("recorded,today,sizes,left_out", [
+    ({"CONTEXT_TOKENS": "65536", "PROMPT_BUDGET": "9000"}, {"CONTEXT_TOKENS": "32768"}, ("32768", "9000"), ""),
+    ({"CONTEXT_TOKENS": "65536", "PROMPT_BUDGET": "40000"}, {"CONTEXT_TOKENS": "32768"}, ("32768", None),
+     "left out: STATEFRAME_PROMPT_BUDGET"),
+    ({"CONTEXT_TOKENS": "32768"}, {"PROMPT_BUDGET": "20000"}, ("32768", "20000"), ""),
+    ({"CONTEXT_TOKENS": "32768", "PROMPT_BUDGET": "9000"}, {"CONTEXT_TOKENS": "65536", "PROMPT_BUDGET": "20000"},
+     ("65536", "20000"), "")])
+def test_a_tighter_recorded_limit_stays_on_another_server(tmp_path, monkeypatch, recorded, today, sizes, left_out):
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={f"STATEFRAME_{k}": v for k, v in recorded.items()})
+    for name, value in today.items():
+        monkeypatch.setenv(f"STATEFRAME_{name}", value)
+    _, shell, printed = resumed(run, monkeypatch, endpoint_url="http://127.0.0.1:9/v1")
+    assert (shell.get("STATEFRAME_CONTEXT_TOKENS"), shell.get("STATEFRAME_PROMPT_BUDGET")) == sizes
+    assert left_out in printed and ("left out" in printed) is bool(left_out)
+
+
+@pytest.mark.parametrize("slot,today", [(131_072, "131072"), (98_304, "65536")])
+def test_the_size_in_use_is_compared_with_the_slot(tmp_path, monkeypatch, slot, today):
+    """A set size has to be that of the slot, also when it came from the profile, so another slot needs today's."""
+    monkeypatch.setattr(Endpoint, "get_slots", lambda *_, **__: [{"n_ctx": slot}])
+    monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", today)
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={"STATEFRAME_CONTEXT_TOKENS": "98304"},
+                      shell_settings=[])
+    shell = resumed(run, monkeypatch)[1]
+    assert shell.get("STATEFRAME_CONTEXT_TOKENS") == (today if slot != 98_304 else None)
+
+
+def test_a_setting_about_the_old_server_is_named_when_it_is_left_out(tmp_path, monkeypatch):
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={"STATEFRAME_PROMPT_CACHE_UNPINNED": "on"},
+                      environment_sources={"STATEFRAME_PROMPT_CACHE_UNPINNED": "ambient:STATEFRAME_PROMPT_CACHE_UNPINNED"})
+    assert resumed(run, monkeypatch)[1]["STATEFRAME_PROMPT_CACHE_UNPINNED"] == "on"
+    _, shell, printed = resumed(run, monkeypatch, endpoint_url="http://127.0.0.1:9/v1")
+    assert "STATEFRAME_PROMPT_CACHE_UNPINNED" not in shell
+    assert "left out: STATEFRAME_PROMPT_CACHE_UNPINNED" in printed
+
+
+def test_no_per_step_model_joins_from_todays_shell_or_file(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".stateframe").mkdir(parents=True)
+    (home / ".stateframe/routes.toml").write_text('schema = "stateframe-routes/1"\n[roles.read]\nmodel = "other"\nendpoint = "http://127.0.0.1:7/v1"\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_ROUTE_EDIT_MODEL", "third")
+    options = shell_at_start(stopped_run(tmp_path / "r", engine_source=OTHER), monkeypatch)[0]
+    assert not runner._resolve_routes(options).active
+    options._capsule = None
+    assert runner._resolve_routes(options).active, "an ordinary run does use them"
+
+
+def test_settings_recorded_beside_the_environment_are_kept(tmp_path, monkeypatch):
+    run = stopped_run(tmp_path, engine_source=OTHER, best_checkpoint="off", schedule_witness="on")
+    monkeypatch.setenv("STATEFRAME_BEST_CHECKPOINT", "on")
+    monkeypatch.setenv("STATEFRAME_KEEP_RUN_ENV", "on")
+    monkeypatch.setenv("STATEFRAME_ENV_SEED_MAX_GB", "3")
+    _, shell, printed = shell_at_start(run, monkeypatch)
+    assert shell["STATEFRAME_BEST_CHECKPOINT"] == "off" and shell["STATEFRAME_SCHEDULE_WITNESS"] == "on"
+    assert shell["STATEFRAME_KEEP_RUN_ENV"] == "on" and shell["STATEFRAME_ENV_SEED_MAX_GB"] == "3"
+    assert "KEEP_RUN_ENV" not in printed
+
+
+def test_a_value_this_release_refuses_is_left_out_and_named(tmp_path, monkeypatch):
+    names = {"STATEFRAME_VISIBLE_REFRESH": "loud", "STATEFRAME_GONE_SETTING": "secret-1", "STATEFRAME_TASK_HIERARCHY": "on"}
+    run = stopped_run(tmp_path, engine_source=OTHER, environment=names,
+                      environment_sources={name: f"ambient:{name}" for name in names},
+                      reasoning_budgets={"old_budget_tokens": {"source": "cli", "value": 5, "conflicts": []}})
+    options, shell, printed = shell_at_start(run, monkeypatch)
+    assert shell["STATEFRAME_TASK_HIERARCHY"] == "on"
+    assert "STATEFRAME_VISIBLE_REFRESH" not in shell and "STATEFRAME_GONE_SETTING" not in shell
+    assert "left out: STATEFRAME_GONE_SETTING, STATEFRAME_VISIBLE_REFRESH, old_budget_tokens" in printed
+    assert "loud" not in printed and "secret-1" not in printed and not options._reasoning_budget_flags
+
+
+@pytest.mark.parametrize("marks", [{}, {"shell_settings": []}])
+def test_a_run_with_default_sizes_carries_none(tmp_path, monkeypatch, marks):
+    sizes = {"STATEFRAME_HERO_MIN_OUTPUT_TOKENS": str(runner.DEFAULT_HERO_MIN_OUTPUT_TOKENS)}
+    run = stopped_run(tmp_path, engine_source=OTHER, environment=sizes, **marks)
+    assert not [name for name in shell_at_start(run, monkeypatch)[1] if name in runner.UNMARKED_SHELL_SETTINGS]
+
+
+def test_a_marked_size_is_kept_even_when_it_is_a_default_today(tmp_path, monkeypatch):
+    size = {"STATEFRAME_HERO_MIN_OUTPUT_TOKENS": str(runner.DEFAULT_HERO_MIN_OUTPUT_TOKENS)}
+    run = stopped_run(tmp_path, engine_source=OTHER, environment={**size, "STATEFRAME_PLAIN_WALL_S": "5"},
+                      shell_settings=list(size))
+    shell = shell_at_start(run, monkeypatch)[1]
+    assert size.items() <= shell.items() and "STATEFRAME_PLAIN_WALL_S" not in shell
 
 
 def test_a_repository_that_already_moved_on_is_not_written_to(tmp_path, monkeypatch):

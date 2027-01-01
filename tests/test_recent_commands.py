@@ -412,3 +412,15 @@ def test_output_cannot_close_the_block(bed):
     assert text.count(recent.HEADER) == text.count(recent.FOOTER) == 1 and "loose text" in text
     row = _without_recent_commands({"role": "user", "content": f"before\n\n{text}\n\nafter"})
     assert row["content"] == "before\n\nafter"
+
+
+def test_a_result_in_the_evidence_block_is_left_out_while_its_reply_is_the_newest(bed):
+    recent.note(bed.runtime, bed.messages)
+    for number, word in enumerate(("one", "two", "three")):
+        _finish(bed, f"native_ab_{number}", f"say {word}", f"$ say {word}\nexit 0 | 0.1s\n{word}-out\n", code=0)
+    assert "one-out" in bed.text() and "two-out" in bed.text() and "three-out" not in bed.text()
+    bed.runtime._call_result_ids = frozenset({"native_ab_0"})  # the second found no room there
+    assert "one-out" not in bed.text() and "two-out" in bed.text()
+    _finish(bed, "native_cd_0", "say four", "$ say four\nexit 0 | 0.1s\nfour-out\n", code=0)
+    text = bed.text()  # that block now belongs to the newer reply
+    assert all(word in text for word in ("one-out", "two-out", "three-out")) and "four-out" not in text

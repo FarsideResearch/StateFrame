@@ -205,6 +205,16 @@ APPROVED_TEST_SIGNALS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("test_container_workspace_copy.py", "test_launcher_sigkill_takes_command_down_and_sweep_removes_copy",
      "process.kill()"):
         (1, "SIGKILLs the copy launcher under test; no StateFrame run"),
+    # A crash in the middle of a command: the run and its engine have to die together. The engine stops by itself soon
+    # after its parent is gone, so nothing may wait or look up a process between the two signals.
+    ("test_run_continuation_killed.py", "test_a_run_killed_during_a_command_continues_after_an_upgrade",
+     "os.kill(process.pid, signal.SIGKILL)"):
+        (1, "kills the held run while its command runs; the run continues from its files, so no checkpoint is awaited"),
+    ("test_run_continuation_killed.py", "test_a_run_killed_during_a_command_continues_after_an_upgrade",
+     "os.kill(engine, signal.SIGKILL)"):
+        (1, "kills the engine of the same held run directly after it; the pid comes from the run's own lock file"),
+    ("test_run_continuation_killed.py", "test_a_run_killed_during_a_command_continues_after_an_upgrade", "process.kill()"):
+        (1, "stops the same held run only when the test has already failed"),
 }
 
 

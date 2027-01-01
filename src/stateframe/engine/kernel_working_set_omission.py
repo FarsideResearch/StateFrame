@@ -17,7 +17,24 @@ from kernel_working_set_render import (
 from kernel_working_set_recovery import RecoveryRouteUnavailable
 from kernel_working_set_stop import MandatoryEnvelopeProof, PromptLimitDiagnostic, ReasonCode
 
+BATCH_RECEIPTS = "[NATIVE BATCH RECEIPTS]"
 NOTICE = "Some request context was omitted for space. Re-read omitted source as needed."
+
+
+def receipt_notices(messages):
+    """The short row that stands in for the receipts of the current reply when they do not fit, by index.
+
+    Receipts no longer than their notice stand for themselves.
+    """
+    from kernel_stateframe_f4 import latest_complete_tool_exchange
+    from kernel_unshown_results import receipts_left_out
+
+    exchange = latest_complete_tool_exchange(messages) or ()
+    return {index: {**row, "content": notice} if len(notice) < len(row["content"]) else row
+            for index, row in enumerate(messages)
+            if row.get("role") == "user" and isinstance(row.get("content"), str)
+            and row["content"].startswith(BATCH_RECEIPTS)
+            and (notice := receipts_left_out(row["content"], exchange)) is not None}
 
 
 def slot_bytes(slot_id, kind, original_bytes, retained_bytes=0, **fields):
@@ -38,7 +55,9 @@ class RequestLoss:
     starved: int        # replies left with less than one useful page
     other_bytes: int    # everything else, not counting whole-file sources
     reply_kept: int = 0  # text still shown of the replies that were cut
-    held_bytes: int = 0  # text missing from loaded skills and from a new page of the user's task
+    held_bytes: int = 0  # text missing from loaded skills, a new page of the user's task and the reply's results
+    results_missing: bool = False  # results of the newest reply are only counted
+    commands_missing: bool = False  # such results are due, and the block of earlier commands gave way
 
     @property
     def harmful(self) -> bool:
@@ -66,11 +85,17 @@ def request_loss(snapshot, dropped):
     if skills is not None:
         held_rows.update(f"message:{i}" for i, row in enumerate(messages)
                          if skills.omission_notices(row.get("content")) is not None)
-    task_cut, replies, starved, other, shown, held = False, 0, 0, 0, 0, 0
+    results = {f"message:{i}" for i in receipt_notices(messages)}
+    held_rows |= results
+    commands = {f"message:{i}": size for i, row in enumerate(messages)
+                if (size := len(json.dumps(row)) - len(json.dumps(_without_recent_commands(row))))} if results else {}
+    task_cut, replies, starved, other, shown, held, missing, gave_way = False, 0, 0, 0, 0, 0, False, False
     for row in dropped:
         size, kept = row["original_bytes"], row["retained_bytes"]
         lost = max(0, size - kept)
         held += lost if row["slot_id"] in held_rows else 0
+        missing = missing or lost > 0 and row["slot_id"] in results
+        gave_way = gave_way or lost >= commands.get(row["slot_id"], lost + 1)
         if row["slot_id"] == task:
             task_cut = longer_than_head
         elif row["slot_id"] in seen:
@@ -82,7 +107,7 @@ def request_loss(snapshot, dropped):
             starved += lost > 0 and kept < min(size, USEFUL_PAGE_BYTES)
         elif row["slot_id"] not in whole_files:
             other += lost
-    return RequestLoss(task_cut, replies, starved, other, shown, held)
+    return RequestLoss(task_cut, replies, starved, other, shown, held, missing, gave_way)
 
 
 def source_omissions(snapshot, prepared):
@@ -364,8 +389,11 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         skill_rows = set(skill_notices) | {index for index, row in enumerate(messages)
                                            if row.get("role") == "user"
                                            and is_omission_notice(row.get("content"))}
+    # The same holds for the results of the current reply's calls: they are there, or counted.
+    short_receipts = {index: row for index, row in receipt_notices(messages).items()
+                      if index not in tail | suffix_indexes}
     keep = (surface_indexes | exchange_indexes | tail | suffix_indexes | skill_rows
-            | {task_index, frame_index})
+            | short_receipts.keys() | {task_index, frame_index})
     keep.discard(None)
     optional = sorted((set(range(len(messages))) - keep) | set(skill_notices), reverse=True)
     insertion = _insertion_index(snapshot, messages)
@@ -379,6 +407,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
     # Reserve the longest wording first; the final wording can only free space.
     rows.update((index, max(notices, key=lambda row: len(row["content"])))
                 for index, notices in skill_notices.items())
+    rows.update(short_receipts)
 
     def settle_skill_notices():
         """Word the notices for the bodies this request really carries; True when one changed.
@@ -440,6 +469,35 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                        role=row.get("role"))
             for index, row in enumerate(messages) if rows.get(index) != row
         ], tuple(rows[index] for index in sorted(suffix_indexes) if index in rows)
+
+    def with_receipts(fitted, price, *, commands_give_way=True):
+        """Put the receipts of the current reply's calls in place of their count when ``price`` accepts the request.
+
+        The request owes an answer for every call of the reply, so they are never optional context. They may
+        use the wider room of required source. Without such room the block of earlier commands gives way.
+        """
+        for index, short in short_receipts.items():
+            if rows.get(index) == messages[index]:
+                continue
+            before = dict(rows)
+            rows[index] = messages[index]
+            tried = price()
+            if tried is None and commands_give_way:
+                rows.update((at, _without_recent_commands(rows[at])) for at in tail - {frame_index} if at in rows)
+                tried = price()
+            if tried is None:
+                rows.update(before)
+                if index not in before:
+                    # Not even the count fitted at first. Room may have come free since.
+                    rows[index] = short
+                    tried = price()
+                    if tried is None:
+                        rows.pop(index)
+            fitted = tried or fitted
+        return fitted
+
+    def rendered_in_exception():
+        return priced_in_exception(render_candidate()[0])
 
     def with_skills_in_exception(fitted):
         """Add loaded skill bodies, newest first, to a request that holds everything required.
@@ -565,7 +623,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         if all(FULL in domain(replace(base, sources=(slot,)), slot) for slot in current):
             in_exception = priced_in_exception(render_candidate()[0])
             if in_exception is not None:
-                return with_skills_in_exception(in_exception)
+                return with_skills_in_exception(with_receipts(in_exception, rendered_in_exception))
         selected[:] = held[0]
         modes.clear()
         modes.update(held[1])
@@ -721,6 +779,14 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                                  for oid in slot.obligation_ids}
             base = replace(base, omission_notice=bool(active_reads - represented_reads))
             prepared = render()
+    if prepared is None and short_receipts:
+        # A request that fits only without the count of its results is still sent.
+        kept = dict(rows)
+        for index in short_receipts:
+            rows.pop(index)
+        prepared = render()
+        if prepared is None:
+            rows.update(kept)
     if prepared is None and required:
         value, candidate = render_candidate()
         wire = candidate.wire
@@ -736,12 +802,13 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                 and measured.prompt_tokens <= floor_exception[0] and size <= floor_exception[1]):
             # The frame ceiling caps optional content. This minimum is the
             # required floor and the verified context holds it: reprice that
-            # same candidate at the wider room and stop (no optional growth).
+            # same candidate at the wider room and stop (no optional growth
+            # beyond the receipts of this reply's calls).
             if settle_skill_notices():
                 value, _ = render_candidate()
             in_exception = priced_in_exception(value)
             if in_exception is not None:
-                return in_exception
+                return with_receipts(in_exception, rendered_in_exception)
         proof = None
         token_cap = (reduced_prompt_limit if not strict_prompt_limit and type(reduced_prompt_limit) is int
                      and reduced_prompt_limit > value.prompt_limit else value.prompt_limit)
@@ -846,6 +913,8 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         if candidate is None:
             rows[index] = reserved_notice
         prepared = candidate or prepared
+    if snapshot.skills_first:
+        prepared = with_receipts(prepared, render, commands_give_way=floor_exception is None)
 
     # Captures already present in a required tool reply have priority over
     # another copy of the same page in a source panel.
@@ -862,6 +931,9 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
     # in a source panel. Grow both before spending space on retained context.
     due_keys = {slot.key for slot in due_reads}
     for fresh in (True, False):
+        if not fresh:
+            # They follow the pages just asked for and come before all other source.
+            prepared = with_receipts(prepared, render, commands_give_way=floor_exception is None)
         group = [slot for slot in sources if (slot.key in due_keys) == fresh]
         for slot in group:
             if (slot.key in modes or (slot.key not in recent
@@ -1022,6 +1094,17 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             if isinstance(retried[0], PreparedCandidate) and all(
                     json.dumps(row["content"])[1:-1].encode() in retried[0].wire for row in shed):
                 return retried
+
+    if floor_exception is not None and any(rows.get(index) != messages[index] for index in short_receipts):
+        # Everything else has its place. Only the results still need the room that required source may use.
+        kept = dict(rows)
+        rows.update((index, messages[index]) for index in short_receipts)
+        in_exception = rendered_in_exception()
+        if in_exception is not None:
+            return in_exception
+        rows.clear()
+        rows.update(kept)
+        prepared = with_receipts(prepared, render)
 
     omissions = source_omissions(snapshot, prepared)
     for index, row in enumerate(messages):
