@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _checkpoint_chunks import decoded_bytes
 from _timeouts import scaled
 
 import kernel_checkpoint
@@ -628,7 +629,9 @@ def test_keyed_run_saves_secret_free_checkpoints_and_resumes_from_latest(
                     f"(length={len(request_key)}, sha256={request_key_sha256})"
                 )
             if path.name.endswith(kernel_checkpoint.CHUNK_SUFFIX):
-                if request_key in zlib.decompress(data):
+                decoded = decoded_bytes(data)
+                assert decoded is not None, f"{path.relative_to(run)} could not be decoded"
+                if request_key in decoded:
                     pytest.fail(
                         f"registered request key found in decoded {path.relative_to(run)} "
                         f"(length={len(request_key)}, sha256={request_key_sha256})"

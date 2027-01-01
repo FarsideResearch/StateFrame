@@ -119,6 +119,4 @@ def test_l0_full_run_capture_parity_against_base(baseline_tree, tmp_path, exampl
                                                             profile_reference=baseline_tree)
     assert current_request == base_request
     assert current_tools == base_tools
-    # Since 0.12.67 a new run names its size settings from the shell. The capture sets none.
-    assert "shell_settings" not in base_spec
-    assert _stable_spec(current_spec) == _stable_spec({**base_spec, "shell_settings": []})
+    assert _stable_spec(current_spec) == _stable_spec(base_spec)

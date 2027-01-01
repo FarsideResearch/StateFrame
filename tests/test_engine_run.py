@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -28,11 +29,118 @@ from fixtures.process_signals import signal_run_owned
 
 TESTS_ROOT = Path(__file__).resolve().parent
 SUBPROCESS_APIS = {"call", "check_call", "check_output", "Popen", "run"}
+# (file, function) -> (exact number of engine calls the scan sees, reason). More or fewer fail.
+# The engine stops itself when its runner is gone, so a kill of the runner ends both.
+# Starts through a launcher script or with a command passed in are not seen, for example in
+# test_hook_wiring_parity.py, test_checkpoint_b_resume_fidelity.py and
+# test_mutation_linux_regressions.py.
 REAL_ENGINE_ALLOWLIST = {
-    "test_edit_scope_widen.py": "pending migration after baseline-pins/capture-isolation",
-    "test_final_cache_layout_host.py": "pending migration after baseline-pins/capture-isolation",
-    "test_hook_wiring_parity.py": "pending migration after baseline-pins/capture-isolation",
-    "tools/compare_no_mcp_requests.py": "pending migration after baseline-pins/capture-isolation",
+    ("config/test_redaction_cli_startup.py",
+     "test_run_reports_endpoint_key_environment_error"): (
+        1, "The helper returns text; this compares exact output bytes of a start that must fail "
+           "before any request. Limit 30 s."),
+    ("config/test_resolver.py",
+     "test_shipped_configuration_resumes_replay_with_unchanged_turn_limit"): (
+        1, "Not moved to the helper yet. Waits at most 360 s for the request. Open: cleanup "
+           "sends SIGTERM and waits 120 s, with no forced kill after that."),
+    ("test_check_tool_root.py",
+     "test_full_run_mounts_the_root_and_no_request_names_it"): (
+        1, "Not moved to the helper yet. Open: this complete run has no time limit at all, so a "
+           "hang holds the test."),
+    ("test_checkpoint_b_load_version.py",
+     "_interrupted_checkpoint"): (
+        1, "Not moved to the helper yet. The waits have limits and cleanup kills the runner."),
+    ("test_checkpoint_b_resume_fidelity.py",
+     "_run_interrupted"): (
+        1, "Not moved to the helper yet. The waits have limits and cleanup ends with a kill of "
+           "the runner."),
+    ("test_contract.py",
+     "_resume_case"): (
+        1, "Not moved to the helper yet. The waits before the kill have limits. Open: the waits "
+           "for the runner to end afterwards have none."),
+    ("test_discovery_no_change_completion.py",
+     "test_discovery_no_change_candidate_answer_is_accepted_once"): (
+        1, "Not moved to the helper yet. A resume that must be refused at start, with a fixed "
+           "limit of 60 s."),
+    ("test_edit_scope_widen.py",
+     "test_acceptance_widened_run_resumes_by_replay"): (
+        1, "Not moved to the helper yet. The waits have limits and cleanup kills the runner."),
+    ("test_final_cache_layout_host.py",
+     "test_scripted_final_sealed_wire_and_planted_violation"): (
+        1, "Not moved to the helper yet. Ordinary call with a limit of 600 s, scaled for slow "
+           "hosts."),
+    ("test_framefit5_incomplete_tool_result.py",
+     "test_cli_bad_grep_scope_gets_a_result_before_the_next_request"): (
+        1, "Not moved to the helper yet. The waits have limits and cleanup kills the process "
+           "group of the runner."),
+    ("test_framefit5_incomplete_tool_result.py",
+     "_unique_call_request_bytes"): (
+        1, "Not moved to the helper yet. The waits have limits and cleanup kills the process "
+           "group of the runner."),
+    ("test_framefit5_incomplete_tool_result.py",
+     "test_cli_resume_after_kill_keeps_reused_call_groups_settled"): (
+        2, "Not moved to the helper yet. For the run and its resume the waits have limits and "
+           "cleanup kills the process group of the runner."),
+    ("test_generated_check_disclosure_e2e.py",
+     "_continue"): (
+        1, "Not moved to the helper yet. Ordinary call with a fixed limit of 600 s."),
+    ("test_mutate_e2e.py",
+     "test_scripted_run_catalog_file_facts_authored_reader_and_cleanup"): (
+        1, "Not moved to the helper yet. Ordinary call with a fixed limit of 420 s."),
+    ("test_mutate_e2e.py",
+     "test_scripted_failed_check_then_authoring_reentry_seals_and_finishes"): (
+        1, "Not moved to the helper yet. Ordinary call with a fixed limit of 420 s."),
+    ("test_mutate_e2e.py",
+     "test_stale_parallel_tool_call_during_authoring_refused_through_work"): (
+        1, "Not moved to the helper yet. Ordinary call with a fixed limit of 240 s."),
+    ("test_mutate_e2e.py",
+     "test_scripted_run_sqlite_input_survives_sigkill_resume_and_cleans_mutation_runtime"): (
+        2, "The run merges error output into standard output, which the helper refuses; its "
+           "waits have limits and cleanup kills the runner. The resume is not moved to the "
+           "helper yet: ordinary call with a fixed limit of 420 s."),
+    ("test_mutate_resume_e2e.py",
+     "test_mutation_run_checkpoints_and_resumes_after_engine_sigkill"): (
+        2, "The run merges error output into standard output, which the helper refuses; its "
+           "waits have limits and cleanup kills the runner. The resume is not moved to the "
+           "helper yet: ordinary call with a fixed limit of 420 s."),
+    ("test_mutate_resume_e2e.py",
+     "_crash_after"): (
+        2, "The run merges error output into standard output, which the helper refuses; its "
+           "waits have limits and cleanup kills the runner. The resume is not moved to the "
+           "helper yet: ordinary call with a fixed limit of 420 s."),
+    ("test_mutate_unbounded_steps.py",
+     "test_prebuilt_run_without_step_limit_submits"): (
+        1, "Not moved to the helper yet. Ordinary call with a fixed limit of 600 s."),
+    ("test_mutation_linux_regressions.py",
+     "_interrupt_and_resume"): (
+        1, "Not moved to the helper yet. The resume is an ordinary call with a fixed limit of "
+           "420 s."),
+    ("test_pytest_expectations_wiring.py",
+     "test_scripted_native_pass_then_submit"): (
+        2, "Not moved to the helper yet. All waits have limits. Open: cleanup of the interrupted "
+           "run sends SIGTERM and waits 30 s, with no forced kill after that."),
+    ("test_r200_r015_edit_depends_choice.py",
+     "_provider_run"): (
+        2, "Not moved to the helper yet. The waits for the interrupted run have limits; the "
+           "complete call has a limit of 300 s, scaled for slow hosts. Open: with a checkpoint, "
+           "cleanup first waits up to 30 s, scaled, for a saved checkpoint and does not kill the "
+           "runner if none comes."),
+    ("test_request_seal_wire_form.py",
+     "_run_scripted"): (
+        1, "Not moved to the helper yet. The waits have limits. Open: an error before the "
+           "planned kill can leave the run behind, because no cleanup stops it."),
+    ("test_run_continuation_killed.py",
+     "test_a_run_killed_during_a_command_continues_after_an_upgrade"): (
+        1, "Discards all output, which the helper refuses. Waits at most 400 s, and cleanup "
+           "kills the runner."),
+    ("test_scoped_check_truth.py",
+     "test_work_delivers_scoped_truth_for_one_of_two_declared_checks"): (
+        1, "Not moved to the helper yet. Ordinary call with a fixed limit of 600 s."),
+    ("tools/macos_mutation_recovery.py",
+     "verify"): (
+        2, "Both calls write to an open log file, which the helper refuses. The waits have "
+           "limits. Open: cleanup of the run sends SIGTERM and waits 30 s, with no forced kill "
+           "after that."),
 }
 
 
@@ -714,14 +822,15 @@ def _starts_engine_run(tokens: list[str | None]) -> bool:
     return False
 
 
-def _engine_subprocess_calls(source: str, relative_path: str) -> list[str]:
+def _engine_subprocess_calls(source: str, relative_path: str) -> list[tuple[str, str]]:
+    """Return the function and the place ("file:line") of each engine call."""
     tree = ast.parse(source, filename=relative_path)
     module_aliases, function_aliases = _subprocess_aliases(tree)
     functions: dict[str, list[ast.AST]] = {}
     for candidate in ast.walk(tree):
         if isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.setdefault(candidate.name, []).append(candidate)
-    calls: list[str] = []
+    calls: list[tuple[str, str]] = []
     scopes: list[ast.AST] = [tree]
 
     class Visitor(ast.NodeVisitor):
@@ -744,22 +853,30 @@ def _engine_subprocess_calls(source: str, relative_path: str) -> list[str]:
                 if argument is not None and _starts_engine_run(
                     _command_tokens(argument, scopes, functions)
                 ):
-                    calls.append(f"{relative_path}:{node.lineno}")
+                    function = ".".join(scope.name for scope in scopes[1:]) or "<module>"
+                    calls.append((function, f"{relative_path}:{node.lineno}"))
             self.generic_visit(node)
 
     Visitor().visit(tree)
     return calls
 
 
-def _guard_scan(sources: dict[str, str], allowlist: dict[str, str]):
+def _guard_scan(sources: dict[str, str], allowlist: dict[tuple[str, str], tuple[int, str]]):
+    """Return all engine calls, the calls beyond the listed number, and entries with too few."""
     engine_calls: list[str] = []
     violations: list[str] = []
+    found: Counter[tuple[str, str]] = Counter()
     for relative_path, source in sources.items():
-        matches = _engine_subprocess_calls(source, relative_path)
-        engine_calls.extend(matches)
-        if relative_path not in allowlist:
-            violations.extend(matches)
-    return engine_calls, violations
+        for function, place in _engine_subprocess_calls(source, relative_path):
+            key = (relative_path, function)
+            found[key] += 1
+            engine_calls.append(place)
+            if found[key] > allowlist.get(key, (0, ""))[0]:
+                violations.append(place)
+    missing = [f"{path}::{function} has {found[path, function]} of {count}"
+               for (path, function), (count, _) in allowlist.items()
+               if found[path, function] < count]
+    return engine_calls, violations, missing
 
 
 def test_real_engine_cli_subprocesses_use_the_shared_helper(capsys):
@@ -767,13 +884,14 @@ def test_real_engine_cli_subprocesses_use_the_shared_helper(capsys):
         path.relative_to(TESTS_ROOT).as_posix(): path.read_text(encoding="utf-8")
         for path in TESTS_ROOT.rglob("*.py")
     }
-    engine_calls, violations = _guard_scan(sources, REAL_ENGINE_ALLOWLIST)
+    engine_calls, violations, missing = _guard_scan(sources, REAL_ENGINE_ALLOWLIST)
     scanned_files = len(sources)
     print(f"engine subprocess guard: expected=0 violations, scanned={scanned_files} files, "
           f"engine_calls={len(engine_calls)}, violated={len(violations)}")
     assert scanned_files > 0
-    assert all(path and reason.strip() for path, reason in REAL_ENGINE_ALLOWLIST.items())
+    assert all(count > 0 and reason.strip() for count, reason in REAL_ENGINE_ALLOWLIST.values())
     assert not violations, "real engine subprocess bypasses helper: " + ", ".join(violations)
+    assert not missing, "listed engine subprocess not found: " + ", ".join(missing)
     assert "expected=0 violations" in capsys.readouterr().out
 
 
@@ -782,7 +900,7 @@ def test_guard_flags_a_planted_bare_subprocess_run():
 import subprocess
 subprocess.run(["python", "-m", "stateframe", "run", "--repo", "repo"], timeout=240)
 '''
-    engine_calls, violations = _guard_scan({"planted_violation.py": source}, {})
+    engine_calls, violations, _ = _guard_scan({"planted_violation.py": source}, {})
 
     assert len(engine_calls) == 1
     assert violations == engine_calls
@@ -795,7 +913,60 @@ def command():
     return ["python", "-m", "stateframe", "resume", "run-dir"]
 subprocess.Popen(command())
 '''
-    engine_calls, violations = _guard_scan({"command_factory.py": source}, {})
+    engine_calls, violations, _ = _guard_scan({"command_factory.py": source}, {})
 
     assert len(engine_calls) == 1
     assert violations == engine_calls
+
+
+LISTED_CALL = '''
+import subprocess
+def test_listed():
+    subprocess.run(["python", "-m", "stateframe", "run", "--repo", "repo"], timeout=240)
+'''
+LISTED_ENTRY = {("listed.py", "test_listed"): (1, "ordinary call with a fixed limit")}
+
+
+@pytest.mark.parametrize(("added", "line"), [
+    ('    subprocess.Popen(["stateframe", "resume", "run-dir"])\n', 5),
+    ('def test_new():\n    subprocess.run(["stateframe", "run", "--repo", "repo"])\n', 6),
+], ids=["same_function", "other_function"])
+def test_guard_flags_a_further_call_in_a_listed_file(added, line):
+    assert _guard_scan({"listed.py": LISTED_CALL}, LISTED_ENTRY) == (["listed.py:4"], [], [])
+
+    _, violations, missing = _guard_scan({"listed.py": LISTED_CALL + added}, LISTED_ENTRY)
+
+    assert violations == [f"listed.py:{line}"]
+    assert missing == []
+
+
+@pytest.mark.parametrize("sources", [{"listed.py": "import subprocess\n"}, {}],
+                         ids=["call_gone", "file_gone"])
+def test_guard_flags_an_entry_without_its_call(sources):
+    assert _guard_scan(sources, LISTED_ENTRY) == ([], [], ["listed.py::test_listed has 0 of 1"])
+
+
+def test_line_counter_survives_a_resume_moving_the_journal_while_it_samples(monkeypatch, tmp_path):
+    """A resume archives sends.jsonl; the monitor must report it gone, not stop the run."""
+    journal = tmp_path / "sends.jsonl"
+    journal.write_bytes(b"one\ntwo\n")
+    counter = engine_run._LineCounter()
+    assert counter.count(journal) == 2
+
+    real_open = Path.open
+
+    def open_after_the_move(self, *args, **kwargs):
+        if self == journal and journal.exists():
+            os.replace(journal, tmp_path / "archived.jsonl")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_after_the_move)
+    assert counter.count(journal) == -1
+    monkeypatch.undo()
+
+    # The next attempt starts its own journal: counted from its first line, then only what is appended.
+    journal.write_bytes(b"new\n")
+    assert counter.count(journal) == 1
+    with journal.open("ab") as stream:
+        stream.write(b"more\npartial")
+    assert counter.count(journal) == 2

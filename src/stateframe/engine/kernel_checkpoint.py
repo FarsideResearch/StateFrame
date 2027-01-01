@@ -30,6 +30,7 @@ import fcntl
 import hashlib
 import io
 import json
+import lzma
 import marshal
 import errno
 import os
@@ -39,6 +40,7 @@ import re
 import signal
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -2597,8 +2599,10 @@ _BIG_FILE = 4 << 20
 # Journal blob stores (worker/measurement-runs/<run>/blobs) are write-once and content-addressed
 # (kernel_measurement._write_journal_blob: temp file + os.link, never rewritten) and grow by
 # thousands of files per run. Re-cloning them every save made the file phase grow with run length
-# (0.41 s at 101 sends). They go to one pool per run instead: each save copies only the NEW
-# blobs into the private checkpoints/blob-pool and records the name list; a restore copies them back.
+# (0.41 s at 101 sends). They go to the chunk cache instead (_snapshot_blob_store). The other
+# write-once folders, and a blob folder holding anything else, use one pool per run: each save copies
+# only the NEW files into the private checkpoints/blob-pool and records the name list; a restore
+# copies them back.
 POOL_DIR = "blob-pool"
 MANIFEST_FILE = "blobs.json"
 # Pool store -> {name: (size, digest)}. Pooled files are write-once; their identity is
@@ -3243,6 +3247,10 @@ def _snapshot_tree(source: Path, target: Path, relative: str, pool: Path, manife
     entries = list(os.scandir(source)) if _is_pooled(relative) and source.is_dir() else None
     if entries is not None and all(entry.is_file(follow_symlinks=False) for entry in entries):
         names = sorted(entry.name for entry in entries)
+        if (file_chunks is not None and _is_blob_store(relative)
+                and _snapshot_blob_store(source, target, relative, names, pool.parent,
+                                         (previous_files or {}).get(relative, ()), file_chunks, seq)):
+            return
         target.mkdir()  # present (empty) in the copy; restore copies the pooled files back in
         store = pool / relative.replace("/", "__")
         known = _POOL_KNOWN.get(str(store))
@@ -3293,6 +3301,146 @@ def _snapshot_tree(source: Path, target: Path, relative: str, pool: Path, manife
         return
     if not _clonefile(source, target):
         _clone(source, target)
+
+
+# Journal blobs are named by the hash of their content and never rewritten, so a checkpoint needs each
+# one once and no per-file record of it. Every save appends its new blobs to the chunk cache as one
+# solid xz stream of (hash, length, canonical JSON) frames, next to the events.jsonl suffix chunks and
+# under the same signature, validation and pruning. A private file per blob cost a 4 KB block, an fsync
+# and about 400 bytes of signed metadata each: 7,000 files and 38 MB in one measured 134-request run.
+_BLOB_NAME = re.compile(r"([0-9a-f]{64})\.zlib")
+_BLOB_FRAME = ">32sQ"
+# Blob-store key -> (secret scan identity, {chunk name: (stat identity, the hashes it holds)}). A chunk is
+# verified, decoded and scanned again when its file or the registered secrets changed, or when a new
+# process continues the run.
+_BLOB_CHUNK_NAMES: dict[str, tuple[tuple, dict[str, tuple[tuple, frozenset[str]]]]] = {}
+
+
+def _blob_chunk_frames(chunk: Path, stored_sha: str):
+    """Yield (hash, decoded blob) from one chunk after its stored bytes match the signed digest."""
+    if _file_sha256(chunk) != stored_sha:
+        raise CheckpointError(f"journal blob chunk {chunk.name} checksum mismatch")
+    size = struct.calcsize(_BLOB_FRAME)
+    try:
+        with lzma.open(chunk, "rb") as stream:
+            while header := stream.read(size):
+                if len(header) != size:
+                    raise CheckpointError(f"journal blob chunk {chunk.name} is truncated")
+                digest, length = struct.unpack(_BLOB_FRAME, header)
+                data = stream.read(length)
+                if len(data) != length:
+                    raise CheckpointError(f"journal blob chunk {chunk.name} is truncated")
+                yield digest.hex(), data
+    except (OSError, EOFError, lzma.LZMAError) as error:
+        raise CheckpointError(f"journal blob chunk {chunk.name} is unreadable") from error
+
+
+def _snapshot_blob_store(source: Path, target: Path, relative: str, names: list[str], root: Path,
+                         previous: list, file_chunks: dict, seq: int) -> bool:
+    """Append the blobs no earlier chunk holds. False: not a plain blob store, so use the file pool.
+
+    Only the longest run of intact chunks whose blobs are all still live is carried forward. A damaged or
+    missing chunk is replaced from the live store instead of reaching every kept checkpoint, and a save
+    after restoring an older checkpoint does not bring back the blobs of the abandoned one.
+    """
+    if __package__:
+        from .kernel_measurement import _read_journal_blob
+    else:
+        from kernel_measurement import _read_journal_blob
+
+    matches = [_BLOB_NAME.fullmatch(name) for name in names]
+    if not all(matches):
+        return False
+    live = [match.group(1) for match in matches]
+    present = frozenset(live)
+    rows: list[list] = []
+    key = _stable_key(relative)
+    identity = _secret_scan_identity()
+    remembered = _BLOB_CHUNK_NAMES.get(f"{root}\0{key}")
+    known = remembered[1] if remembered is not None and remembered[0] == identity else {}
+    if not known:  # a new process or a new secret: the names already saved are checked again too
+        for name in names:
+            _check_path_secrets(source / name)
+    held: dict[str, tuple[tuple, frozenset[str]]] = {}
+    for row in previous:
+        name, stored_sha = row[0], row[4]
+        chunk = root / CACHE_DIR / name
+        try:
+            entry = known.get(name)
+            info = os.lstat(chunk)
+            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if entry is None or entry[0] != stamp:
+                digests = []
+                for digest, data in _blob_chunk_frames(chunk, stored_sha):
+                    _check_registered_secrets(data, failure_type=_StateFileSecretError)
+                    digests.append(digest)
+                entry = (stamp, frozenset(digests))
+        except _StateFileSecretError:
+            raise
+        except (OSError, CheckpointError):
+            break
+        if not entry[1] <= present:
+            break
+        rows.append(list(row))
+        held[name] = entry
+    covered = frozenset().union(*(digests for _stamp, digests in held.values()))
+    new = [digest for digest in live if digest not in covered]
+    if new:
+        folder = Path(_SAVE.get("artifact_root", root)) / CACHE_DIR
+        _private_dir(folder)
+        name = f"blobs-{key}-{seq:08d}-{os.getpid()}{CHUNK_SUFFIX}"
+        temporary = folder / f".{name}.tmp"
+        raw_digest, stored_digest = hashlib.sha256(), hashlib.sha256()
+        encoder = lzma.LZMACompressor(preset=1)
+        journal = source.parent / "events.jsonl"
+        try:
+            with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+                def put(encoded: bytes) -> None:
+                    output.write(encoded)
+                    stored_digest.update(encoded)
+
+                for digest in new:
+                    _check_path_secrets(source / f"{digest}.zlib")
+                    try:
+                        data = _read_journal_blob(journal, digest)
+                    except (OSError, ValueError) as error:
+                        raise CheckpointError("journal blob could not be captured for checkpoint") from error
+                    _check_registered_secrets(data, failure_type=_StateFileSecretError)
+                    for part in (struct.pack(_BLOB_FRAME, bytes.fromhex(digest), len(data)), data):
+                        raw_digest.update(part)
+                        put(encoder.compress(part))
+                put(encoder.flush())
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, folder / name)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        start = rows[-1][2] if rows else 0
+        rows.append([name, start, start + len(new), raw_digest.hexdigest(), stored_digest.hexdigest()])
+        # Not remembered: the next save verifies the published file once before trusting it.
+    _BLOB_CHUNK_NAMES[f"{root}\0{key}"] = (identity, held)
+    target.mkdir()  # present (empty) in the copy; restore writes the blobs back in
+    shutil.copystat(source, target, follow_symlinks=False)
+    file_chunks[relative] = rows
+    return True
+
+
+def _restore_blob_store(root: Path, live: Path, relative: str, rows: list) -> None:
+    """Write every chunked blob back as the private loose file the journal reader expects."""
+    if not live.is_dir() or live.is_symlink():
+        raise CheckpointError(f"journal blob store placeholder missing: {relative}")
+    position = 0
+    for name, start, end, _raw_sha, stored_sha in rows:
+        if start != position:
+            raise CheckpointError(f"journal blob chunks are discontinuous: {relative}")
+        for digest, data in _blob_chunk_frames(root / CACHE_DIR / name, stored_sha):
+            descriptor = os.open(live / f"{digest}.zlib", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(zlib.compress(data, 6))
+            position += 1
+        if position != end:
+            raise CheckpointError(f"journal blob chunk has the wrong count: {relative}")
 
 
 # Per-run content-addressed store of run files. A file is stored once per (bytes, mode): the object
@@ -3494,6 +3642,49 @@ def _capture_recorded(source: Path, destination: Path, relpath: str,
     return cloned
 
 
+def _link_seed_file(seed_file: str, live: os.stat_result, digest: str, destination: str) -> bool:
+    """Hard-link the shared environment seed's copy of a file when it holds exactly the captured bytes.
+
+    The run environment is a private copy of its seed, so storing it again doubled the size of every
+    live run by its virtualenv. Nothing writes to a published seed, and seed eviction refuses files
+    that are linked elsewhere. A live file is never linked. False: store the file as usual.
+    """
+    try:
+        info = os.lstat(seed_file)
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != live.st_size
+                or (info.st_dev, info.st_ino) == (live.st_dev, live.st_ino)
+                or _file_sha256(seed_file) != digest):
+            return False
+        os.link(seed_file, destination, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        return False
+    linked = os.lstat(destination)
+    if (linked.st_dev, linked.st_ino, linked.st_size, linked.st_mtime_ns) != (
+            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+        os.unlink(destination)  # the seed name was swapped after its bytes were checked
+        return False
+    return True
+
+
+def _prior_copy_unchanged(prior: os.stat_result, live: os.stat_result, digest: str,
+                          objects: Path | None) -> bool:
+    """False when an environment file's prior copy may no longer hold the bytes its digest was recorded for.
+
+    Such a copy can be an inode shared with the environment seed, also one whose seed was since moved
+    aside, rebuilt or removed. An in-place write gives it a new modification time, while an untouched
+    copy keeps the time it shares with the live file. This save's own object store is never written to.
+    """
+    if prior.st_mtime_ns == live.st_mtime_ns:
+        return True
+    if objects is None:
+        return False
+    try:
+        stored = os.lstat(objects / f"{digest}-{stat.S_IMODE(live.st_mode):o}")
+    except OSError:
+        return False
+    return (stored.st_dev, stored.st_ino) == (prior.st_dev, prior.st_ino)
+
+
 def _copy_tree(source: Path, target: Path, previous: Path | None,
                durable_inodes: set[tuple[int, int]], *, seed: Path | None = None,
                objects: Path | None = None,
@@ -3503,9 +3694,9 @@ def _copy_tree(source: Path, target: Path, previous: Path | None,
 
     Each regular file is hashed once per stat tuple (``_live_digest``). Resolution, in order: (1) the
     previous snapshot's copy, hard-linked, when its recorded sha256 equals the live digest; (2) the
-    content-addressed ``objects`` store when the save has one (stored once, ever); (3) a private copy.
-    ``seed`` is accepted for the call contract only: content matching already shares seed-identical
-    bytes, so no seed-specific copy path remains.
+    environment ``seed``'s file at the same path when it holds the same bytes: cloned from the live
+    file on macOS, hard-linked elsewhere; (3) the content-addressed ``objects`` store when the save has
+    one (stored once, ever); (4) a private copy.
     """
     if objects is None:
         objects = _SAVE.get("snapshot_objects")
@@ -3519,6 +3710,7 @@ def _copy_tree(source: Path, target: Path, previous: Path | None,
     prefix = _SAVE.get("copy_prefix", "")
     darwin = sys.platform == "darwin"
     seed_root = None if seed is None else os.fspath(seed)
+    shares_seed = not darwin and (seed_root is not None or prefix == "env")
     counts = {"linked": 0, "copied": 0, "cloned": 0}
     src_root, dst_root = os.fspath(source), os.fspath(target)
     prev_root = None if previous is None else os.fspath(previous)
@@ -3598,6 +3790,8 @@ def _copy_tree(source: Path, target: Path, previous: Path | None,
                         and (prior.st_dev, prior.st_ino) != (info.st_dev, info.st_ino)
                         and prior.st_size == size):
                     recorded = prior_digests.get(relpath) if prior_digests is not None else None
+                    if shares_seed and not _prior_copy_unchanged(prior, info, digest, objects):
+                        recorded = None  # hash the copy again; the live bytes are stored if it differs
                     prior_digest = recorded if type(recorded) is str else _file_sha256(prior_path)
                     if prior_digest == digest:
                         status = _link_or_copy(Path(prior_path), destination, Path(path),
@@ -3622,6 +3816,14 @@ def _copy_tree(source: Path, target: Path, previous: Path | None,
                     _note_new_bytes(0 if cloned else info.st_size)
                     counts["cloned" if cloned else "copied"] += 1
                     continue
+            if (seed_root is not None and not darwin and digest is not None
+                    and _link_seed_file(os.path.join(seed_root, relpath), info, digest, destination)):
+                linked = os.lstat(destination)
+                durable_inodes.add((linked.st_dev, linked.st_ino))  # synced when the seed was published
+                if digests is not None:
+                    digests[relpath] = digest
+                counts["linked"] += 1
+                continue
             if objects is not None:
                 object_name = f"{digest}-{stat.S_IMODE(info.st_mode):o}"
                 if os.path.lexists(objects / object_name):
@@ -5278,7 +5480,7 @@ def _prune_pool(root: Path, run_dir: Path, checkpoints: tuple[Path, ...] | None 
     """Drop pooled files that no kept checkpoint lists and that the live run no longer has.
 
     A pooled file still present in the live directory is listed again by the next save, so it is
-    kept. A file removed from the live run is freed
+    kept while any kept checkpoint uses the pool for that directory. A file removed from the live run is freed
     once no kept checkpoint names it, so the pool is bounded by the kept checkpoints plus the live run.
     """
     pool = root / POOL_DIR
@@ -5315,7 +5517,8 @@ def _prune_pool(root: Path, run_dir: Path, checkpoints: tuple[Path, ...] | None 
         live = run_dir / store.name.replace("__", "/")
         keep = referenced.get(store.name, set())
         for entry in os.scandir(store):
-            if entry.name not in keep and not os.path.lexists(live / entry.name):
+            # No kept checkpoint lists this store: its files are saved as chunks now, not pooled again.
+            if entry.name not in keep and (not keep or not os.path.lexists(live / entry.name)):
                 os.unlink(entry.path)
             _writer_progress()
 
@@ -5468,6 +5671,9 @@ def _restore_files(checkpoint: Path, run_dir: Path, meta: dict) -> None:
                 pool_sources[f"{relative}/{name}"] = store / name
     _restore_modes(run_dir, meta)
     for relative, rows in meta.get("file_chunks", {}).items():
+        if _is_blob_store(relative) and ".." not in relative.split("/"):
+            _restore_blob_store(checkpoint.parent, run_dir / relative, relative, rows)
+            continue
         if (not relative.startswith("worker/measurement-runs/")
                 or relative.count("/") != 3 or not relative.endswith("/events.jsonl")):
             raise CheckpointError(f"invalid audit journal path {relative!r}")

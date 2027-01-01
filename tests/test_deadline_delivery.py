@@ -102,7 +102,7 @@ def test_a_stalled_stop_checks_by_the_delivery_deadline_and_keeps_the_alarm(stop
 def test_a_check_cut_at_the_delivery_deadline_is_recorded_as_cut(stopped_run):
     """The check's helper was killed at the deadline (an error, no result): recorded as cut."""
     options, run, state, execute = stopped_run
-    options._deadline = time.monotonic() + runner.DELIVERY_RECORD_MARGIN_S + 0.3
+    options._deadline = time.monotonic() + runner.DELIVERY_RECORD_MARGIN_S + 3.0
 
     def cut(_command, deadline):
         time.sleep(max(0.0, deadline - time.monotonic()) + 0.05)
@@ -151,7 +151,7 @@ def test_a_check_error_before_the_delivery_deadline_still_ends_the_run(stopped_r
 
 def test_the_run_alarm_inside_the_check_is_never_recorded_as_a_cut(stopped_run):
     options, _, state, execute = stopped_run
-    options._deadline = time.monotonic() + runner.DELIVERY_RECORD_MARGIN_S + 0.1
+    options._deadline = time.monotonic() + runner.DELIVERY_RECORD_MARGIN_S + 3.0
 
     def alarm(_command, deadline):
         time.sleep(max(0.0, deadline - time.monotonic()) + 0.05)
@@ -160,6 +160,73 @@ def test_the_run_alarm_inside_the_check_is_never_recorded_as_a_cut(stopped_run):
     state.after = alarm
     with pytest.raises(runner.RunDeadlineExceeded):
         execute()
+
+
+def test_a_final_check_that_hangs_is_stopped_by_the_run_limit(stopped_run):
+    """Only the summary and storage work are outside the limit, not the check before them."""
+    options, run, state, execute = stopped_run
+    options.timeout_s = 60.0
+    options._deadline = time.monotonic() + 60.0
+
+    def hang(_command, _deadline):
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0 and not options._run_limit_ended
+        options._deadline = time.monotonic() + 0.3  # the limit arrives while the check hangs
+        signal.setitimer(signal.ITIMER_REAL, 0.3)
+        time.sleep(30)
+        pytest.fail("the run limit did not stop the check")
+
+    state.after = hang
+    with pytest.raises(runner.RunDeadlineExceeded), runner._wall_deadline(options):
+        execute()
+    assert time.monotonic() - options._deadline < 20
+    assert not (run / "summary.json").exists()
+
+
+def test_the_run_limit_ends_with_the_summary_and_not_before(stopped_run, monkeypatch):
+    options, run, state, execute = stopped_run
+    options.timeout_s = 60.0
+    options._deadline = time.monotonic() + 60.0
+    state.after = _passing
+    armed = []
+    real = runner._write_json_atomic
+
+    def write(path, *args, **kwargs):
+        if path == run / "summary.json":
+            armed.append(signal.getitimer(signal.ITIMER_REAL)[0] > 0)
+        return real(path, *args, **kwargs)
+
+    def past_the_limit(*_args, **_kwargs):
+        options._deadline = time.monotonic() - 5
+        return {"checkpoints": None, "env": None}
+
+    monkeypatch.setattr(runner, "_write_json_atomic", write)
+    monkeypatch.setattr(runner, "finish_run_storage", past_the_limit)
+    with runner._wall_deadline(options):
+        summary = execute()
+    assert armed == [False]
+    assert summary["check_outcome"] == "pass"
+
+
+@pytest.mark.parametrize("left", [60.0, 0.0])
+def test_a_second_attempt_runs_under_the_run_limit_again(stopped_run, left):
+    """A resume replays the run after a refused checkpoint, also when that attempt wrote a full summary."""
+    options, run, state, execute = stopped_run
+    options.timeout_s = 60.0
+    options._deadline = time.monotonic() + 60.0
+    state.after = _passing
+    if left:
+        with runner._wall_deadline(options):
+            execute()
+            assert options._run_limit_ended and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+            execute()
+        assert len(state.checks) == 4
+        assert 0 < state.checks[3]["itimer"] <= 60
+        return
+    with pytest.raises(runner.RunDeadlineExceeded), runner._wall_deadline(options):
+        execute()
+        options._deadline = time.monotonic() - 1  # nothing is left for the second attempt
+        execute()
+    assert len(state.checks) == 2
 
 
 def test_no_check_starts_without_time_before_the_delivery_deadline(stopped_run):

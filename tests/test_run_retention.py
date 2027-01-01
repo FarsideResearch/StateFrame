@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _journal import journal_bytes
+from _storage_journal import locked_journal_writer
 from stateframe import resume, runner, storage_gc
 
 
@@ -230,3 +232,302 @@ def test_checkpoint_cleanup_failure_is_reported_and_does_not_change_result(tmp_p
     assert result["checkpoints"] is None
     assert checkpoint.is_file()
     assert "checkpoints were not removed" in capsys.readouterr().out
+
+
+def _stopped_run(run):
+    """A budget-stopped run with a checkpoint, an environment and loose measurement records."""
+    import hashlib
+    import zlib
+
+    journal = run / "worker/measurement-runs/abc"
+    (journal / "blobs").mkdir(parents=True)
+    payload = b'{"text":"evidence"}'
+    digest = hashlib.sha256(payload).hexdigest()
+    (journal / "blobs" / f"{digest}.zlib").write_bytes(zlib.compress(payload))
+    (journal / "events.jsonl").write_text('{"kind":"run_started"}\n')
+    for name in ("checkpoints/0001/state.pkl", "env/pyvenv.cfg", "worker/candidates/1.json",
+                 "worker/continuation-workspaces/w/repo/app.py", "parent/app.py", "workspace/app.py",
+                 "tool-tape.jsonl", "sends.jsonl"):
+        path = run / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("kept")
+    (run / "engine-result.json").write_text(json.dumps({"result": {"result": "RESPONSE_BUDGET_EXHAUSTED"}}))
+    return journal, digest
+
+
+def test_a_resumable_stop_seals_records_and_keeps_all_resume_state(tmp_path):
+    from stateframe.engine.kernel_journal_store import open_journal
+    from stateframe.engine.kernel_measurement import _read_journal_blob
+
+    journal, digest = _stopped_run(tmp_path)
+    kept = {path: path.read_bytes() for path in tmp_path.rglob("*")
+            if path.is_file() and journal not in path.parents}
+
+    assert runner.finish_run_storage(tmp_path) == {"checkpoints": None, "env": None}
+
+    assert {path: path.read_bytes() for path in kept} == kept
+    assert not (journal / "events.jsonl").exists()
+    assert not list((journal / "blobs").glob("*.zlib"))
+    with open_journal(journal) as source:
+        assert source.read() == '{"kind":"run_started"}\n'
+    assert _read_journal_blob(journal / "events.jsonl", digest) == b'{"text":"evidence"}'
+
+
+@pytest.mark.parametrize("intent", [".journal-publication", ".journal-observer-report"])
+def test_a_journal_with_an_interrupted_append_stays_loose_for_resume(tmp_path, intent):
+    # resume.archive_attempt repairs these against the plain events.jsonl.
+    journal, digest = _stopped_run(tmp_path)
+    (journal / intent).write_text("{}")
+
+    runner.finish_run_storage(tmp_path)
+
+    assert (journal / "events.jsonl").is_file()
+    assert (journal / "blobs" / f"{digest}.zlib").is_file()
+
+
+def test_a_journal_that_is_still_being_written_is_not_sealed(tmp_path, capsys):
+    journal, digest = _stopped_run(tmp_path)
+    with locked_journal_writer(journal / "events.jsonl") as writer:
+        runner.finish_run_storage(tmp_path)
+        assert "journal writer still holds" in capsys.readouterr().out
+        writer.write(b'{"kind":"late"}\n')
+    assert journal_bytes(journal).endswith(b'{"kind":"late"}\n')
+    assert (journal / "blobs" / f"{digest}.zlib").is_file()
+    runner.finish_run_storage(tmp_path)
+    assert (journal / "events.jsonl.xz").is_file()
+
+
+def test_compacted_records_are_private_to_the_owner(tmp_path):
+    journal, _digest = _stopped_run(tmp_path)
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "requests/0001.json").write_text('{"n":1}')
+    runner.finish_run_storage(tmp_path)
+    for path in (journal / "events.jsonl.xz", tmp_path / "requests.pack.xz"):
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_finished_run_seals_a_journal_that_resume_will_never_repair(tmp_path, monkeypatch):
+    journal, _digest = _stopped_run(tmp_path)
+    (journal / ".journal-publication").write_text("{}")
+    monkeypatch.setattr(resume, "run_finished_for_good", lambda _run: True)
+    runner.finish_run_storage(tmp_path)
+    assert (journal / "events.jsonl.xz").is_file()
+
+
+def _slow_storage(monkeypatch, *, interrupt=None):
+    """Make journal sealing hang the way a large journal does, inside the step's own error handling."""
+    import time
+
+    from stateframe.engine import kernel_journal_store
+
+    def slow(plain, temporary):
+        temporary.write_bytes(b"partial")
+        if interrupt is not None:
+            raise interrupt
+        while True:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(kernel_journal_store, "_write_sealed_journal", slow)
+    from stateframe import storage_gc
+    monkeypatch.setattr(storage_gc, "_measurement_api", lambda: kernel_journal_store)
+
+
+def _options(tmp_path, seconds):
+    import time
+    from types import SimpleNamespace
+
+    return SimpleNamespace(timeout_s=seconds, _deadline=None if seconds is None else time.monotonic() + seconds,
+                           keep_checkpoints=False, keep_run_env=False,
+                           _stateframe_home_identity=runner._STARTUP_HOME_IDENTITY_UNSET)
+
+
+def test_slow_storage_work_never_turns_a_stop_at_the_time_limit_into_an_error(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    journal, digest = _stopped_run(tmp_path)
+    _slow_storage(monkeypatch)
+    options, lines = _options(tmp_path, 8.0), []  # storage work is stopped 3 s before the limit
+
+    with runner._wall_deadline(options):  # raises RunDeadlineExceeded while the limit is enforced
+        deadline = runner._end_run_limit(options)
+        assert runner._finish_storage_in_time(options, tmp_path, lines.append, deadline) == {
+            "checkpoints": None, "env": None}
+        assert time.monotonic() < deadline
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+    assert any("before the time limit" in line for line in lines)
+    assert journal_bytes(journal) == b'{"kind":"run_started"}\n'
+    assert (journal / "blobs" / f"{digest}.zlib").is_file()
+    assert not list(journal.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("late", ["before", "during"])
+def test_a_limit_that_passes_around_storage_work_keeps_the_result(tmp_path, monkeypatch, late):
+    import signal
+    import time
+
+    journal, _digest = _stopped_run(tmp_path)
+    options, lines, clock = _options(tmp_path, 60.0), [], time.monotonic
+
+    def pass_the_limit():  # by the clock, and an alarm that is set goes off
+        monkeypatch.setattr(time, "monotonic", lambda: clock() + 60.0)
+        if signal.getitimer(signal.ITIMER_REAL)[0]:
+            signal.setitimer(signal.ITIMER_REAL, 0.01)
+        time.sleep(0.1)
+
+    def blocked(*_args, **_kwargs):  # like a slow fsync: the alarm is delivered afterwards
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+        try:
+            pass_the_limit()
+        finally:  # another thread can take the alarm, so its handler can raise in here
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+
+    if late == "during":
+        monkeypatch.setattr(runner, "finish_run_storage", blocked)
+    with runner._wall_deadline(options):
+        deadline = runner._end_run_limit(options)
+        if late == "before":
+            pass_the_limit()
+        assert runner._finish_storage_in_time(options, tmp_path, lines.append, deadline) == {
+            "checkpoints": None, "env": None}
+        assert time.monotonic() > deadline
+    assert any("before the time limit" in line for line in lines)
+    assert (journal / "events.jsonl").is_file()
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, runner.Terminated])
+def test_an_interrupt_during_storage_work_keeps_the_result(tmp_path, monkeypatch, interrupt):
+    journal, _digest = _stopped_run(tmp_path)
+    _slow_storage(monkeypatch, interrupt=interrupt())
+    lines = []
+    assert runner._finish_storage_in_time(_options(tmp_path, None), tmp_path, lines.append, None) == {
+        "checkpoints": None, "env": None}
+    assert any("interrupted" in line for line in lines)
+    assert (journal / "events.jsonl").is_file() and not list(journal.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_ctrl_c_at_any_file_step_of_storage_work_loses_no_record(tmp_path, monkeypatch, when):
+    import os
+    import zlib
+
+    from stateframe import request_records
+    from stateframe.engine.kernel_journal_store import open_journal
+    from stateframe.engine.kernel_measurement import _read_journal_blob
+
+    real = {name: getattr(os, name) for name in ("fsync", "link", "replace", "rename", "unlink")}
+    requests = {f"{n:04d}.json": json.dumps({"messages": [f"turn {n}"]}).encode() for n in (1, 2)}
+    second = b'{"text":"more evidence"}'
+    interrupted = []
+
+    def compact(run, stop_at):
+        """Interrupt the numbered file step; return whether the work got that far."""
+        steps = 0
+
+        def step(name):
+            def call(*args, **kwargs):
+                nonlocal steps
+                steps += 1
+                now = steps == stop_at
+                if now and when == "before":
+                    raise KeyboardInterrupt
+                try:
+                    return real[name](*args, **kwargs)
+                finally:
+                    if now:  # also after a step that failed, such as removing a file that is already gone
+                        raise KeyboardInterrupt
+            return call
+
+        lines = []
+        with monkeypatch.context() as patch:
+            for name in real:
+                patch.setattr(os, name, step(name))
+            assert runner._finish_storage_in_time(_options(tmp_path, None), run, lines.append, None) == {
+                "checkpoints": None, "env": None}
+        assert not any("warning" in line for line in lines)
+        return any("was interrupted" in line for line in lines)
+
+    for stop_at in range(1, 200):
+        run = tmp_path / str(stop_at)
+        run.mkdir()
+        journal, digest = _stopped_run(run)
+        other = hashlib.sha256(second).hexdigest()
+        (journal / "blobs" / f"{other}.zlib").write_bytes(zlib.compress(second))
+        (run / "requests").mkdir()
+        for name, data in requests.items():
+            (run / "requests" / name).write_bytes(data)
+
+        def check(run=run, journal=journal, digest=digest, other=other):
+            with open_journal(journal) as source:
+                assert source.read() == '{"kind":"run_started"}\n'
+            assert _read_journal_blob(journal / "events.jsonl", digest) == b'{"text":"evidence"}'
+            assert _read_journal_blob(journal / "events.jsonl", other) == second
+            assert request_records.list_request_records(run) == sorted(requests)
+            assert {name: request_records.read_request_record(run, name) for name in requests} == requests
+
+        if not compact(run, stop_at):
+            break
+        interrupted.append(stop_at)
+        check()
+        assert not compact(run, 0)  # the next pass finishes the work
+        check()
+        assert not list((journal / "blobs").glob("*.zlib")) and not list((run / "requests").iterdir())
+    else:
+        pytest.fail("storage work did not end")
+    assert len(interrupted) > 10, interrupted
+
+
+@pytest.mark.parametrize(("result", "stopped"), [
+    ("RESPONSE_BUDGET_EXHAUSTED", True), ("STOPPED_INCOMPLETE", True), ("CANCELLED", True), ("CRASHED", True),
+    ("SUBMITTED", False)])
+def test_a_stopped_run_says_that_it_compacts_before_the_work_starts(tmp_path, monkeypatch, result, stopped):
+    journal, _digest = _stopped_run(tmp_path)
+    (tmp_path / "engine-result.json").write_text(json.dumps({"result": {"result": result}}))
+    lines, seen = [], []
+    real = storage_gc.seal_measurements
+
+    def seal(*args, **kwargs):
+        seen.append(list(lines))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(storage_gc, "seal_measurements", seal)
+    runner._finish_storage_in_time(_options(tmp_path, None), tmp_path, lines.append, None)
+
+    notice = ["Compacting the run's records to save disk space. Ctrl-C skips the rest; nothing is lost."]
+    # A finished run also removes its environment, and this made-up one gives a warning.
+    assert [[line for line in before if not line.startswith("warning:")] for before in seen] == [
+        notice if stopped else []]
+    assert (journal / "events.jsonl.xz").is_file()
+
+
+def test_no_compacting_notice_when_the_time_limit_has_already_passed(tmp_path):
+    _stopped_run(tmp_path)
+    lines = []
+    runner._finish_storage_in_time(_options(tmp_path, None), tmp_path, lines.append, 0.0)
+    assert len(lines) == 1 and "before the time limit" in lines[0]
+
+
+def test_repeated_request_strings_are_scanned_once_and_a_new_secret_is_still_found(monkeypatch):
+    from stateframe import request_records
+    from stateframe.engine import kernel_checkpoint
+
+    monkeypatch.setattr(kernel_checkpoint, "_SECRETS", [])
+    scanned = []
+    real = kernel_checkpoint._check_registered_secrets
+
+    def counting(data, *args, **kwargs):
+        scanned.append(bytes(data))
+        return real(data, *args, **kwargs)
+
+    monkeypatch.setattr(kernel_checkpoint, "_check_registered_secrets", counting)
+    records = {f"{n:04d}.json": json.dumps({"messages": ["repeated text", f"turn {n}"]}).encode()
+               for n in range(1, 6)}
+    strings = request_records._CleanStrings()
+    request_records._check_bundle_records(records, strings)
+    request_records._check_bundle_records(records, strings)
+    assert scanned.count(b"repeated text") == 1
+
+    kernel_checkpoint._SECRETS.append(b"repeated text")
+    with pytest.raises(request_records.RequestRecordsError):
+        request_records._check_bundle_records(records, strings)

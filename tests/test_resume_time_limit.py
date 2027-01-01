@@ -19,11 +19,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from _journal import measurement_events
+from _journal import measurement_events, measurement_journal_paths
 from _timeouts import scaled
 import kernel_countdown_slot as countdown
 from stateframe.replay_tape import (
     Replayer, recorded_countdown_seconds, recorded_time_left, with_recorded_countdown)
+from stateframe.request_records import list_request_records, read_request_record
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
 from engine_run import run_monitored, start_monitored
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
@@ -486,6 +487,14 @@ def test_timeout_run_killed_mid_run_resumes_faithfully(tmp_path, checkpoint):
                             require_checkpoint_saved=checkpoint == "on")
         script.release.set()
         process.communicate(timeout=scaled(120))
+        # The stopped run keeps its resume state, but its records are already sealed; the resume
+        # below must rebuild every request byte for byte from that layout.
+        stopped = run / "worker/measurement-runs"
+        assert [path.name for path in measurement_journal_paths(run)] == ["events.jsonl.xz"]
+        assert not list(stopped.glob("*/blobs/*.zlib"))
+        stopped_requests = {name: read_request_record(run, name) for name in list_request_records(run)}
+        assert stopped_requests and not list((run / "requests").glob("*.json"))
+        assert (run / "checkpoints/LATEST").is_file() == (checkpoint == "on")
         resumed = run_monitored([sys.executable, "-m", "stateframe", "resume", str(run),
                                  "--endpoint", endpoint], env=environment,
                                 capture_output=True, text=True, expected_seconds=scaled(600))
@@ -506,6 +515,11 @@ def test_timeout_run_killed_mid_run_resumes_faithfully(tmp_path, checkpoint):
     assert "time limit: none" not in resumed.stdout
     assert not (run / "checkpoint-refused.json").exists()
     assert not (run / "resume-divergence.json").exists()
+    # The stopped attempt's sealed records move to its archive and never mix with the new attempt's.
+    archive = run / "attempts/1"
+    assert {name: read_request_record(archive, name)
+            for name in list_request_records(archive)} == stopped_requests
+    assert len(list_request_records(run)) == len(list((run / "wire").glob("*.request.json")))
     rebuilt = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
     # Every recorded request, including the in-flight one, is rebuilt byte for byte. Timing is
     # available in the sidecar and never needs to be inserted into model-facing bytes.
@@ -523,3 +537,81 @@ def test_timeout_run_killed_mid_run_resumes_faithfully(tmp_path, checkpoint):
     live_paths = sorted((run / "wire").glob("*.request.json"))[len(replayed):]
     live = [recorded_time_left(path) for path in live_paths]
     assert live and all(value is not None and value <= seconds_left for value in live)
+
+
+class _StopTwice(Script):
+    """Holds the third request, then after a resume the fourth, until the test stops the engine."""
+
+    def __init__(self):
+        super().__init__(json.loads((ROOT / "examples/discount_bug.script.json").read_text()))
+        self.holds = {position: (threading.Event(), threading.Event()) for position in (2, 3)}
+
+    def next_call(self, offered):
+        waiting, release = self.holds.get(self.position, (None, None))
+        if waiting is not None and not release.is_set():
+            waiting.set()
+            if not release.wait(scaled(120)):
+                raise TimeoutError("held request was not released")
+            raise ScriptStepUnavailable("request interrupted before a response")
+        return super().next_call(offered)
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize("checkpoint", ["on", "off"])
+def test_a_run_stopped_twice_resumes_from_sealed_records_each_time(tmp_path, checkpoint):
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT / "examples/discount_bug", repo)
+    run = tmp_path / "run"
+    script = _StopTwice()
+    server = serve(script)
+    endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+    environment = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "STATEFRAME_CHECKPOINT": checkpoint}
+    program = [sys.executable, "-m", "stateframe"]
+    resume_command = [*program, "resume", str(run), "--endpoint", endpoint]
+    commands = ([*program, "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
+                 "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
+                 "--test-python", sys.executable, "--max-turns", "16", "--quiet"], resume_command)
+    process, stopped = None, []
+    try:
+        for command, (waiting, release) in zip(commands, script.holds.values(), strict=True):
+            launched_after = time.time()
+            process = start_monitored(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, run_dir=run, expected_seconds=scaled(600), step="run stopped twice",
+                                      watch_paths=(run / "checkpoints",))
+            while not waiting.wait(0.5):
+                assert process.poll() is None, "run ended before the held request"
+            wire = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
+            child, = subprocess.check_output(["pgrep", "-P", str(process.pid)], text=True).split()
+            identity = record_identity(int(child), launched_after=launched_after, command_fragment="_child.py")
+            signal_run_verified(run, int(child), identity, signal.SIGKILL,
+                                deadline=time.monotonic() + scaled(120), what="repeated stop",
+                                require_checkpoint_saved=checkpoint == "on")
+            release.set()
+            process.communicate(timeout=scaled(120))
+            assert [path.name for path in measurement_journal_paths(run)] == ["events.jsonl.xz"]
+            records = {name: read_request_record(run, name) for name in list_request_records(run)}
+            assert records and not list((run / "requests").glob("*.json"))
+            stopped.append((wire, records))
+        resumed = run_monitored(resume_command, env=environment, capture_output=True, text=True,
+                                expected_seconds=scaled(600))
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        script.assert_consumed()
+    finally:
+        for _waiting, release in script.holds.values():
+            release.set()
+        if process is not None and process.poll() is None:
+            signal_run_owned(run, process, signal.SIGKILL, deadline=time.monotonic(),
+                             what="repeated stop cleanup", require_checkpoint_saved=False, group=True)
+            process.communicate(timeout=scaled(10))
+        server.shutdown()
+        server.server_close()
+
+    assert not (run / "checkpoint-refused.json").exists()
+    assert not (run / "resume-divergence.json").exists()
+    first, second = stopped
+    final = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
+    assert len(first[0]) == 3 and len(second[0]) == 4
+    assert second[0][:3] == first[0] and final == second[0]  # the script ends with the fourth request
+    for attempt, (_wire, records) in enumerate(stopped, 1):
+        archive = run / f"attempts/{attempt}"
+        assert {name: read_request_record(archive, name) for name in list_request_records(archive)} == records

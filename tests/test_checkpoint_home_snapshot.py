@@ -5,10 +5,10 @@ import io
 import json
 import time
 import tracemalloc
-import zlib
 from pathlib import Path
 
 import pytest
+from _checkpoint_chunks import decoded_bytes
 from secret_scan_helpers import seven_layer_json
 
 from stateframe.engine import kernel_checkpoint as checkpoint
@@ -218,11 +218,8 @@ def _artifact_contents(root: Path):
             continue
         stored = path.read_bytes()
         yield path, stored
-        try:
-            decoded = zlib.decompress(stored)
-        except zlib.error:
-            continue
-        yield path, decoded
+        if (decoded := decoded_bytes(stored)) is not None:
+            yield path, decoded
 
 
 def test_snapshot_drops_run_symlink_into_external_stateframe_home(tmp_path, monkeypatch):
@@ -413,10 +410,8 @@ def test_key_rewrite_before_publication_cannot_add_a_new_unscanned_secret(tmp_pa
         assert any(path in staged_pool for path in staged_pool_files)
         decoded_chunks = []
         for path in staged_chunks:
-            try:
-                decoded_chunks.append((path.name, zlib.decompress(path.read_bytes())))
-            except zlib.error:
-                pass
+            if (decoded := decoded_bytes(path.read_bytes())) is not None:
+                decoded_chunks.append((path.name, decoded))
         assert any(name.startswith("file-") and replacement in data
                    for name, data in decoded_chunks)
         assert any(not name.startswith("file-") and replacement in data

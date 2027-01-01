@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Callable
 
 from .engine.kernel_pid_liveness import identity_alive, pid_alive
-from .storage_gc import (_acquire_gc_lock, _check_live_locks, _discover_runs, _logical_tree_bytes,
+from .storage_gc import (ENV_REMOVAL_NAME, _acquire_gc_lock, _check_live_locks, _discover_runs, _logical_tree_bytes,
                          remove_run_env, remove_tree, stateframe_home)
 
 # The only paths relative to a run directory this module may remove. Not a denylist: anything absent is safe.
-SCRATCH_ALLOWLIST = ("env", "home/env-seeds", "worker/repo-intel-cache")
+# The leftover of a cut-off environment removal goes first; its manifest is already written.
+SCRATCH_ALLOWLIST = (ENV_REMOVAL_NAME, "env", "home/env-seeds", "worker/repo-intel-cache")
 MIN_IDLE_HOURS = 48.0
 JOURNAL_NAME = "scratch-sweep.jsonl"
 ENGINE_IDENTITY_FILE = ".engine.identity.json"

@@ -44,6 +44,20 @@ class MemfixSpool(HistorySpool):
     _memfix_forced = True
 
 
+class EvidenceSpool(MemfixSpool):
+    """Host evidence rows average about 32 KB and are read back rarely: deflate them on disk.
+
+    Every row also stands in the run journal, whose checkpoint capture scans the plain text for
+    registered secrets. Workspace-object checkpoints scan this image instead, so there it stays plain.
+    """
+
+    _compress_records = True
+
+    def __init__(self, directory=None):
+        super().__init__(directory=directory)
+        self._compress_new = os.environ.get("STATEFRAME_WORKSPACE_OBJECTS", "").strip().lower() != "on"
+
+
 class _DecodedCache:
     def __init__(self, budget: int):
         self._budget = budget
@@ -81,7 +95,7 @@ class SpoolEventMap(_DecodedCache, Mapping):
 
     def __init__(self, directory=None):
         super().__init__(EVENT_CACHE_BYTES)
-        self._rows = MemfixSpool(directory=directory)
+        self._rows = EvidenceSpool(directory=directory)
         self._positions: dict[str, int] = {}
 
     def append(self, key: str, value: dict) -> None:

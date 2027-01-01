@@ -37,6 +37,7 @@ from tools.pinned_tree import pinned_tree
 from tools.stale_notice import notices_left_out, without_stale_notice
 
 from stateframe import profiles
+from stateframe.request_records import list_request_records, read_request_record
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -205,7 +206,7 @@ def scripted_startup(tmp_path, startup_script):
                 return start_monitored(command, env=env, cwd=tmp_path, run_dir=run, step=name)
             process = run_monitored(command, env=env, cwd=tmp_path, run_dir=run, step=name)
             if action == "run":
-                assert (run / "requests" / f"{turns:04d}.json").is_file(), process.stdout + process.stderr
+                assert f"{turns:04d}.json" in list_request_records(run), process.stdout + process.stderr
             elif process.returncode != 0:
                 raise AssertionError(process.stdout + process.stderr)
             return run
@@ -921,8 +922,7 @@ def test_disabled_launch_uses_no_pilot_modules_and_matches_enabled_wire(tmp_path
                            "--check-cmd", "true", "--max-turns", "1", "--quiet"]
                 process = run_monitored(command, env=env, run_dir=run,
                                         step=f"scripted startup with pilot {mode}")
-                marker = run / "requests" / "0001.json"
-                assert marker.is_file(), process.stdout + process.stderr
+                assert "0001.json" in list_request_records(run), process.stdout + process.stderr
                 spec = json.loads((run / "spec.json").read_text())
                 assert "STATEFRAME_SEND1_WAVE4" not in spec["environment"]
                 if mode == "off":
@@ -931,7 +931,7 @@ def test_disabled_launch_uses_no_pilot_modules_and_matches_enabled_wire(tmp_path
                     assert not (run / "parent-start.json").exists()
                 else:
                     assert spec["send1_wave4"] is True
-                results.append((marker.read_bytes(), (run / "wire/0001.request.json").read_bytes()))
+                results.append((read_request_record(run, "0001.json"), (run / "wire/0001.request.json").read_bytes()))
         finally:
             server.shutdown()
     assert results[0] == results[1]

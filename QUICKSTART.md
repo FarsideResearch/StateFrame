@@ -105,7 +105,8 @@ the reply. The probe did not run. Use a project test or a manual check to
 verify the affected requirement before applying the result. If the clause ID
 field in the reply is empty, find the submitted ID in the
 `behavior_witness_unrunnable` entry of the
-[run journal](docs/guide/storage.md#what-a-run-stores).
+[run journal](docs/guide/storage.md#what-a-run-stores). When a run finishes or stops,
+StateFrame normally compresses the journal to `events.jsonl.xz`.
 
 If you use [`predict`](docs/guide/tools.md#interpreting-a-prediction), review the
 selected test result and the requirement list separately. An `UNPROBED` item

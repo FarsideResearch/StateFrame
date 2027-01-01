@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -392,6 +393,22 @@ def test_sweep_is_dry_run_by_default_and_removes_only_the_allowlist(tmp_path):
     records = [json.loads(line) for line in (tmp_path / "home/scratch-sweep.jsonl").read_text().splitlines()]
     assert {Path(r["path"]).name for r in records} >= {"env", "env-seeds", "repo-intel-cache"}
     assert all(r["run_id"] == "dead" and r["bytes"] >= 0 and r["reason"] for r in records)
+
+
+@pytest.mark.parametrize("new_env", [False, True])
+def test_sweep_finishes_an_environment_removal_that_was_cut_off(tmp_path, new_env):
+    now = time.time()
+    run = _run_dir(tmp_path / "runs", "cut", age_hours=100, now=now)
+    (run / "env").rename(run / ".env-removing")
+    if new_env:
+        shutil.copytree(run / ".env-removing", run / "env")
+    _stamp_old(run, now)
+    warnings = []
+    result = scratch_sweep.sweep_scratch([tmp_path / "runs"], apply=True, home=tmp_path / "home", now=now,
+                                         printer=warnings.append)
+    assert result["runs"][0]["status"] == "swept"
+    assert not (run / ".env-removing").exists() and not (run / "env").exists()
+    assert not [line for line in warnings if line.startswith("warning")]
 
 
 def test_sweep_never_touches_runs_younger_than_48_hours(tmp_path):
