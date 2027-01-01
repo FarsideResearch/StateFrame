@@ -133,7 +133,7 @@ for separate solver and side-call reasoning settings and context limits.
 If a required-source request stops before sending, the run summary reports the measured
 limit when available. See [troubleshooting](docs/guide/troubleshooting.md#troubleshooting).
 
-Finished runs trim checkpoints and run environments by default; preview older storage with `stateframe gc` and see [run storage](docs/guide/storage.md) for recovery and cleanup options.
+Finished runs trim checkpoints and run environments by default. StateFrame compresses the journal and the request records of finished and stopped runs. A stopped run keeps its checkpoints and its environment, so it can still resume. Preview older storage with `stateframe gc`; add `--include-unfinished` to include stopped runs, which cannot resume once they are cleaned up. See [run storage](docs/guide/storage.md) for recovery and cleanup options.
 
 This excerpt comes from a local-model run with a 33,344-token prompt budget. Local paths and the startup banner are omitted.
 

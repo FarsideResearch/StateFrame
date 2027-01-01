@@ -59,8 +59,27 @@ def _iter_json_strings(value: object) -> Iterator[str]:
             pending.extend((item, depth) for item in current)
 
 
-def _check_bundle_records(records: dict[str, bytes]) -> None:
+class _CleanStrings:
+    """Strings already scanned clean for one set of registered secrets.
+
+    Every request repeats the conversation so far, so most strings recur in each record. A changed
+    secret list empties the set, and only clean strings enter it.
+    """
+
+    def __init__(self) -> None:
+        self._identity: object = None
+        self._clean: set[str] = set()
+
+    def bind(self, guard) -> set[str]:
+        identity = guard._secret_scan_identity()
+        if identity != self._identity:
+            self._identity, self._clean = identity, set()
+        return self._clean
+
+
+def _check_bundle_records(records: dict[str, bytes], strings: _CleanStrings | None = None) -> None:
     guard = _checkpoint_guard()
+    clean = (strings or _CleanStrings()).bind(guard)
     try:
         for data in records.values():
             # Scan serialized bytes too: an object-shaped record may contain an
@@ -72,7 +91,9 @@ def _check_bundle_records(records: dict[str, bytes]) -> None:
                 raise RequestRecordsError(
                     "preflight request record is not valid JSON") from error
             for value in _iter_json_strings(decoded):
-                guard._check_registered_secrets(value.encode("utf-8", errors="surrogatepass"))
+                if value not in clean:
+                    guard._check_registered_secrets(value.encode("utf-8", errors="surrogatepass"))
+                    clean.add(value)
     except guard.CheckpointError as error:
         raise RequestRecordsError(_SECRET_GUARD_REASON) from error
 
@@ -141,7 +162,8 @@ def _check_decompressed_pack(pack: Path) -> None:
         raise RequestRecordsError(_SECRET_GUARD_REASON) from error
 
 
-def _pack_records(pack: Path, *, use_cache: bool = True) -> dict[str, bytes]:
+def _pack_records(pack: Path, *, use_cache: bool = True,
+                  strings: _CleanStrings | None = None) -> dict[str, bytes]:
     """Read every sealed record; security callers also scan the raw tar stream."""
     try:
         info = pack.stat()
@@ -169,7 +191,7 @@ def _pack_records(pack: Path, *, use_cache: bool = True) -> dict[str, bytes]:
                 # Security callers scan decompressed bytes before records enter the mapping.
                 # Reader caching must never hide a member from bundle verification.
                 if not use_cache:
-                    _check_bundle_records({member.name: data})
+                    _check_bundle_records({member.name: data}, strings)
                 records[member.name] = data
     except (OSError, tarfile.TarError, lzma.LZMAError, EOFError) as error:
         raise RequestRecordsError(f"sealed request pack is damaged: {error}") from error
@@ -297,14 +319,16 @@ def seal_request_records(
         return removed
 
     temporary = root / f".{PACK_NAME}.{uuid.uuid4().hex}.tmp"
+    strings = _CleanStrings()
     try:
         records = _all_records(root)
-        _check_bundle_records(records)
-        with temporary.open("xb") as stream:
+        _check_bundle_records(records, strings)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
             _write_archive(stream, records)
             stream.flush()
             os.fsync(stream.fileno())
-        if _pack_records(temporary, use_cache=False) != records:
+        if _pack_records(temporary, use_cache=False, strings=strings) != records:
             raise RequestRecordsError("sealed request pack differs from the loose records")
         try:
             guard.check_registered_secret_file(temporary)

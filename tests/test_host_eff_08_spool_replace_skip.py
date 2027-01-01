@@ -73,13 +73,13 @@ def test_repeated_identical_reassignments_keep_spool_flat(tmp_path, write_calls)
 def test_changed_replacement_is_written_and_reads_back(tmp_path, write_calls):
     values = [{"n": n} for n in range(10)]
     spool = _spool_with(tmp_path, values)
-    root_before = spool._root
+    before = spool._snapshot()  # the newest partial leaf lives beside the root
     write_calls.clear()
 
     spool._replace_encoded(3, _encode({"n": 3, "status": "FAIL"}))
 
     assert write_calls, "a changed row must be written"
-    assert spool._root != root_before
+    assert spool._snapshot() != before
     expected = list(values)
     expected[3] = {"n": 3, "status": "FAIL"}
     assert list(spool) == expected

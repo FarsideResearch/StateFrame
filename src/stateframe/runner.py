@@ -20,7 +20,7 @@ import sys
 import threading
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
@@ -697,11 +697,13 @@ def _wall_deadline(options: RunOptions):
     def expired(signum, frame):
         raise RunDeadlineExceeded("run deadline exhausted; partial artifacts remain in the run directory")
 
+    options._run_limit_ended = False
     previous = signal.signal(signal.SIGALRM, expired)
     try:
         signal.setitimer(signal.ITIMER_REAL, _remaining(options))
         yield
-        _remaining(options)
+        if not options._run_limit_ended:
+            _remaining(options)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
@@ -874,6 +876,8 @@ class RunOptions:
     _engine_stop: dict[str, object] | None = field(default=None, init=False, repr=False)
     # Kept only in this host process and set by drive after a real normal plateau exit.
     _normal_plateau_generation: tuple[int, int, int] | None = field(default=None, init=False, repr=False)
+    _run_limit_ended: bool = field(default=False, init=False, repr=False)  # set when only the summary is left
+    _stopped_by_user: bool = field(default=False, init=False, repr=False)  # Ctrl-C or SIGTERM ended this attempt
     route_cli: list[str] = field(default_factory=list)
     routes_file: Path | None = None
     _routes: routes.RouteTable | None = field(default=None, init=False, repr=False)
@@ -4822,22 +4826,27 @@ def finish_run_storage(run_dir: Path, *, keep_checkpoints: bool = False,
                        keep_run_env: bool = False, printer=print,
                        startup_home_identity: object = _STARTUP_HOME_IDENTITY_UNSET
                        ) -> dict[str, int | None]:
-    """Apply finish-time storage actions without allowing cleanup errors to change the result."""
+    """Apply finish-time storage actions without allowing cleanup errors to change the result.
+
+    A run that stopped but can still resume keeps its checkpoints and environment. Its records are
+    sealed all the same: resume moves them to ``attempts/`` and only reads them there, through readers
+    that accept both layouts. The exact bytes stay recoverable.
+    """
     removed: dict[str, int | None] = {"checkpoints": None, "env": None}
     try:
-        if not resume_module.run_finished_for_good(run_dir):
-            return removed
+        finished = resume_module.run_finished_for_good(run_dir)
     except Exception as error:
         printer(f"warning: finished-run storage was not checked: {type(error).__name__}: {error}")
         return removed
-    try:
-        removed["checkpoints"] = clean_finished_checkpoints(run_dir, keep=keep_checkpoints)
-    except Exception as error:
-        printer(f"warning: checkpoints were not removed: {type(error).__name__}: {error}")
-    try:
-        removed["env"] = clean_finished_run_env(run_dir, keep=keep_run_env)
-    except Exception as error:
-        printer(f"warning: run environment was not removed: {type(error).__name__}: {error}")
+    if finished:
+        try:
+            removed["checkpoints"] = clean_finished_checkpoints(run_dir, keep=keep_checkpoints)
+        except Exception as error:
+            printer(f"warning: checkpoints were not removed: {type(error).__name__}: {error}")
+        try:
+            removed["env"] = clean_finished_run_env(run_dir, keep=keep_run_env)
+        except Exception as error:
+            printer(f"warning: run environment was not removed: {type(error).__name__}: {error}")
     try:
         from . import storage_gc
     except Exception as error:
@@ -4854,6 +4863,90 @@ def finish_run_storage(run_dir: Path, *, keep_checkpoints: bool = False,
         except Exception as error:
             printer(f"warning: {label} was not sealed: {type(error).__name__}: {error}")
     return removed
+
+
+# Storage work after the summary aims to end this long before the run deadline.
+STORAGE_END_MARGIN_S = 3.0
+
+
+class _StorageTimeUp(BaseException):
+    """Stops optional storage work. Not an Exception: each storage step reports and swallows those."""
+
+
+def _end_run_limit(options: RunOptions) -> float | None:
+    """Stop enforcing the run deadline and return it. Called when only the summary is left to write.
+
+    A late alarm, or the check when the run returns, would otherwise replace a finished result with an
+    error. Everything before the summary stays bounded; the deadline still ends optional storage work.
+    """
+    options._run_limit_ended = True
+    if options._deadline is not None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    return options._deadline
+
+
+def _enforce_run_limit(options: RunOptions) -> None:
+    """Enforce the run deadline again when a resume replays the run after an attempt that had ended it."""
+    if not options._run_limit_ended:
+        return
+    if options.timeout_s is not None:
+        signal.setitimer(signal.ITIMER_REAL, _remaining(options))
+    options._run_limit_ended = False
+
+
+@contextmanager
+def _storage_deadline(deadline: float | None):
+    """Interrupt storage work shortly before ``deadline``. A step that cannot be interrupted ends late."""
+    if deadline is None:
+        yield
+        return
+
+    def expired(signum, frame):
+        raise _StorageTimeUp()
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _StorageTimeUp()
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(remaining - STORAGE_END_MARGIN_S, remaining / 2))
+        yield
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, previous)
+
+
+def _stopped_before_the_end(run_dir: Path) -> bool:
+    """Whether finish-time storage work packs the records of a run that did not finish for good."""
+    try:
+        return not resume_module.run_finished_for_good(run_dir)
+    except Exception:  # finish_run_storage reports this and packs nothing
+        return False
+
+
+def _finish_storage_in_time(options: RunOptions, run_dir: Path, printer,
+                            deadline: float | None) -> dict[str, int | None]:
+    """Run finish-time storage work without letting a deadline or Ctrl-C replace the run's result.
+
+    Every step publishes by rename and removes loose files only afterwards, so stopping between or
+    inside steps leaves readable records. ``stateframe gc`` can finish the work for a finished run.
+    """
+    try:
+        with _storage_deadline(deadline):
+            if _stopped_before_the_end(run_dir):  # a long run takes several seconds here, after its last message
+                printer("Compacting the run's records to save disk space. Ctrl-C skips the rest; "
+                        "nothing is lost.")
+            return finish_run_storage(run_dir, keep_checkpoints=options.keep_checkpoints,
+                                      keep_run_env=options.keep_run_env, printer=printer,
+                                      startup_home_identity=options._stateframe_home_identity)
+    except _StorageTimeUp:
+        printer("Run records were not fully compacted before the time limit; they stay readable.")
+    except KeyboardInterrupt:  # a second Ctrl-C, or SIGTERM: the run itself is already recorded
+        options._stopped_by_user = True
+        printer("Compacting run records was interrupted; they stay readable.")
+    return {"checkpoints": None, "env": None}
 
 
 def _stop_group(process: subprocess.Popen) -> None:
@@ -6650,9 +6743,16 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
                        if checkpoint and checkpoint.get("status") != "skipped" else None)
             if refused is None:
                 return summary
+            if options._stopped_by_user:
+                # The replay would go on with model calls after the user stopped the run. The next resume
+                # finds the refusal in this attempt's files and does the replay then.
+                if summary.get("runtime_outcome") == "cancelled":
+                    return summary
+                raise KeyboardInterrupt
             # Fail open: a checkpoint that cannot be restored faithfully is never continued from. Keep the
             # refused attempt's files and replay the interrupted attempt from the start instead.
             printer(f"checkpoint restore refused ({refused}); falling back to replaying the run")
+            _enforce_run_limit(options)  # before the copies below
             state["attempt"] = int(state["attempt"]) + 1
             state["spec"] = spec
             saved = _capture_saved_work(run_dir, state)
@@ -6754,7 +6854,10 @@ def _checkpoint_refusal(run_dir: Path, child_exit: object = None) -> str | None:
         present = False
     if not present:
         if child_exit == CHECKPOINT_REFUSED_EXIT:
-            return f"engine refused the checkpoint (exit status {CHECKPOINT_REFUSED_EXIT}; no refusal record)"
+            reason = f"engine refused the checkpoint (exit status {CHECKPOINT_REFUSED_EXIT}; no refusal record)"
+            with suppress(OSError):  # a resume that is stopped now has to find it later
+                _write_json_atomic(path, {"error": "CheckpointRefused", "reason": reason})
+            return reason
         return None
     try:
         record = json.loads(path.read_text())
@@ -7373,6 +7476,7 @@ def _project_final_outcome(summary: dict[str, object], projection_args: dict[str
 
 def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: workcopy.WorkCopy,
              spec: dict, *, saved: bool = False) -> dict[str, object]:
+    _enforce_run_limit(options)
     required_ledger_enabled = _required_test_ledger_enabled()
     required_ledger, initial_ledger_reason = _new_required_test_ledger(required_ledger_enabled)
     required_ledger_reasons = ({"ledger": initial_ledger_reason}
@@ -7699,6 +7803,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             child_exit = drive(run_dir, options, printer)
         except KeyboardInterrupt:
             child_exit, cancelled = 130, True
+            options._stopped_by_user = True
         except OSError as error:
             raise RunError(f"could not start engine: {error}") from error
         checkpoint = (spec.get("resume") or {}).get("checkpoint")
@@ -8145,20 +8250,20 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             run_dir, spec["skills"], provider_sends=summary.get("provider_sends") or 0)
         if skills_report is not None:
             summary["skills"] = skills_report
+    deadline = _end_run_limit(options)
     _write_json_atomic(run_dir / "summary.json", summary, sort_keys="applied_with_contested_originals" not in summary)
-    removed = finish_run_storage(run_dir, keep_checkpoints=options.keep_checkpoints,
-                                 keep_run_env=options.keep_run_env, printer=printer,
-                                 startup_home_identity=options._stateframe_home_identity)
+    if outcomes.resume_hint_applies(summary):
+        # Printed before storage work, so an interrupted cleanup never hides how to continue.
+        if summary.get("engine_result") == outcomes.DEADLINE_EXCEEDED:
+            limit = " --run-timeout-seconds <seconds>"
+        else:
+            limit = " --max-turns <more>" if summary["runtime_outcome"] == "budget_stop" else ""
+        printer(f"stopped before finishing; continue it with: stateframe resume {run_dir}{limit}")
+    removed = _finish_storage_in_time(options, run_dir, printer, deadline)
     if removed["checkpoints"] is not None:
         printer(f"Removed checkpoints ({removed['checkpoints'] / 1e6:,.0f} MB); run finished. "
                 "Use --keep-checkpoints to keep them.")
     if removed["env"] is not None:
         printer(f"Removed run env ({removed['env'] / 1e6:,.0f} MB); run finished. "
                 "Use --keep-run-env to keep it.")
-    if outcomes.resume_hint_applies(summary):
-        if summary.get("engine_result") == outcomes.DEADLINE_EXCEEDED:
-            limit = " --run-timeout-seconds <seconds>"
-        else:
-            limit = " --max-turns <more>" if summary["runtime_outcome"] == "budget_stop" else ""
-        printer(f"stopped before finishing; continue it with: stateframe resume {run_dir}{limit}")
     return summary

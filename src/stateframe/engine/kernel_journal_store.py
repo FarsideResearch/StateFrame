@@ -114,8 +114,10 @@ def _live_engine_lock_guard(directory: Path):
 def _write_sealed_journal(plain: Path, temporary: Path) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
-    with plain.open("rb") as source, temporary.open("xb") as raw:
-        with lzma.LZMAFile(raw, "wb", preset=6) as target:
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    with os.fdopen(descriptor, "wb") as raw, plain.open("rb") as source:
+        # Preset 2: a quarter of the time of 6 for about 2% of the journal size, while the user waits.
+        with lzma.LZMAFile(raw, "wb", preset=2) as target:
             while chunk := source.read(1024 * 1024):
                 digest.update(chunk)
                 size += len(chunk)
@@ -144,6 +146,27 @@ def _unlink_plain_journal(plain: Path) -> None:
     plain.unlink()
 
 
+@contextmanager
+def _journal_writer_guard(plain: Path):
+    """Hold the lock a journal writer keeps on its file, so no append can land in a file being replaced."""
+    import fcntl
+
+    try:
+        fd = os.open(plain, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        yield False  # absent (already sealed) or unusable: sealing reports that itself
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield True
+            return
+        yield False
+    finally:
+        os.close(fd)
+
+
 def seal_measurement_run(directory: str | os.PathLike[str]) -> dict[str, object]:
     """Durably seal a finished journal; callers must finish runs without a live marker first.
 
@@ -155,7 +178,10 @@ def seal_measurement_run(directory: str | os.PathLike[str]) -> dict[str, object]
     with _live_engine_lock_guard(root) as reason:
         if reason is not None:
             return {"sealed": False, "reason": reason}
-        return _seal_measurement_run(root)
+        with _journal_writer_guard(root / "events.jsonl") as writing:
+            if writing:
+                return {"sealed": False, "reason": "a journal writer still holds events.jsonl"}
+            return _seal_measurement_run(root)
 
 
 def _seal_measurement_run(root: Path) -> dict[str, int]:

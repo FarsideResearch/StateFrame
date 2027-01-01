@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from _checkpoint_chunks import decoded_bytes
 from detreason.world_knowledge import WorldKnowledgeStore
 from kernel_continuation_journal import ContinuationJournal
 from kernel_generated_artifacts import GeneratedArtifactIndex
@@ -503,11 +504,7 @@ def test_registered_secret_in_chunked_index_is_refused_before_chunk_write(
         for chunk in cache.glob(f"*{checkpoint.CHUNK_SUFFIX}"):
             stored = chunk.read_bytes()
             assert secret.encode() not in stored
-            try:
-                raw = zlib.decompress(stored)
-            except zlib.error:
-                raw = b""
-            assert secret.encode() not in raw
+            assert secret.encode() not in (decoded_bytes(stored) or b"")
 
 
 def test_registered_secret_in_audit_chunk_is_refused_before_chunk_write(tmp_path, monkeypatch):
@@ -531,11 +528,7 @@ def test_registered_secret_in_audit_chunk_is_refused_before_chunk_write(tmp_path
         for chunk in cache.iterdir():
             stored = chunk.read_bytes()
             assert secret.encode() not in stored
-            try:
-                raw = zlib.decompress(stored)
-            except zlib.error:
-                raw = b""
-            assert secret.encode() not in raw
+            assert secret.encode() not in (decoded_bytes(stored) or b"")
 
 
 def _tree_bytes(root: Path) -> dict[str, bytes | None]:

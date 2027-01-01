@@ -14,6 +14,7 @@ import pytest
 from _timeouts import scaled
 from engine_run import run_monitored
 
+from stateframe.request_records import list_request_records
 from stateframe import cli
 from stateframe.scripted_endpoint import Script, serve
 
@@ -167,7 +168,7 @@ def test_installed_startup_sends_through_bash_from_a_relocated_directory(tmp_pat
         finally:
             server.shutdown()
 
-    assert (run / "requests/0001.json").is_file(), result.stdout + result.stderr
+    assert "0001.json" in list_request_records(run), result.stdout + result.stderr
     assert (run / "parent-start.json").is_file()
     script.assert_consumed()
     assert [json.loads((run / "wire/0001.request.json").read_bytes())] == script.requests

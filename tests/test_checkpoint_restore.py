@@ -23,7 +23,7 @@ from kernel_continuation_workspace import ContinuationWorkspace, WorkspaceError
 import kernel_request_diet
 import kernel_wire_identity
 import kernel_vacuity_truth
-from stateframe import _child, replay_tape, resume, runner
+from stateframe import _child, profiles, replay_tape, resume, runner
 from stateframe.engine import kernel_checkpoint, kernel_tool_tape
 from stateframe.profiles import load
 from scripts import checkpoint_restore_probe
@@ -321,6 +321,205 @@ def test_resume_checkpoint_opt_out_controls_selection(monkeypatch):
     monkeypatch.setenv("STATEFRAME_CHECKPOINT", "")
     spec["environment"]["STATEFRAME_CHECKPOINT"] = "off"
     assert runner.checkpoint_resume_off(spec)
+
+
+def test_resume_drops_the_rest_of_a_cut_off_environment_removal(tmp_path):
+    run = tmp_path / "run"
+    (run / ".env-removing/lib").mkdir(parents=True)
+    (run / ".env-removing/lib/module.py").write_text("left over")
+    (run / ".env-removing/lib").chmod(0o500)  # packages can be read-only
+    spec = {"environment": {}, "max_turns": 10}
+    (run / "spec.json").write_text(json.dumps(spec))
+    resume.archive_attempt({"run": run, "spec": spec, "max_turns": 10, "attempt": 1}, tmp_path,
+                           use_checkpoint=False)
+    assert not list(run.rglob(".env-removing"))
+
+
+def _refused_resume(tmp_path, *, unanswered=b'{"request":2,"state":"wrong"}'):
+    """Attempt 1 answered three requests; attempt 2 restored the checkpoint after the first one."""
+    run = tmp_path / "run"
+    first, live = run / "attempts/1/wire", run / "wire"
+    first.mkdir(parents=True)
+    live.mkdir()
+    answer = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+    for number in (1, 2, 3):
+        (first / f"{number:04d}.request.json").write_text(json.dumps({"request": number}))
+        (first / f"{number:04d}.response.json").write_text(answer)
+    (live / "0001.request.json").write_text(json.dumps({"request": 1}))
+    (live / "0001.response.json").write_text(answer)
+    if unanswered is not None:
+        (live / "0002.request.json").write_bytes(unanswered)
+    tape = replay_tape.build(first, first.parent / "sends.jsonl")
+    assert len(tape) == 3
+    (run / "checkpoints/0001").mkdir(parents=True)
+    (run / "parent").mkdir()
+    spec = {"schema": "stateframe-run/1", "repo": str(tmp_path), "parent_snapshot": str(run / "parent"),
+            "chat_url": "http://localhost/v1/chat/completions", "model": "test", "max_turns": 10,
+            "environment": {}, "engine_source": profiles.engine_source_summary(), "public_row": {},
+            "resume": {"attempt": 2, "previous_attempt": str(first.parent), "tape": tape,
+                       "checkpoint": {"dir": str(run / "checkpoints/0001"), "step": 1, "sends": 1, "tail": 2,
+                                      "pending": None}}}
+    (run / "spec.json").write_text(json.dumps(spec))
+    return run
+
+
+@pytest.mark.parametrize("evidence", ["record", "divergence", "request"])
+def test_a_refused_checkpoint_is_never_the_source_of_a_later_resume(tmp_path, monkeypatch, evidence):
+    run = _refused_resume(tmp_path)
+    if evidence == "record":
+        (run / "checkpoint-refused.json").write_text(json.dumps({"error": "CheckpointUnfaithful"}))
+    if evidence != "request":
+        (run / "resume-divergence.json").write_text(json.dumps({"checkpoint": True}))
+    monkeypatch.setattr(resume, "select_checkpoint", lambda *_args, **_kwargs: pytest.fail("a checkpoint was chosen"))
+
+    state = resume.assess(run)
+    assert state["tape_count"] == 3
+    assert resume.archive_attempt(state, tmp_path) == run / "attempts/2"
+
+    saved = json.loads((run / "spec.json").read_text())["resume"]
+    assert saved["previous_attempt"] == str(run / "attempts/1") and "checkpoint" not in saved
+    assert [item["request"] for item in saved["tape"]] == [
+        str(run / f"attempts/1/wire/{number:04d}.request.json") for number in (1, 2, 3)]
+    assert "refused its checkpoint" in saved["checkpoint_refused"]
+    # Stopped once more, before the replay wrote anything: the same recording is still the source.
+    state = resume.assess(run)
+    assert state["tape_count"] == 3
+    resume.archive_attempt(state, tmp_path, use_checkpoint=False)
+    again = json.loads((run / "spec.json").read_text())["resume"]
+    assert [item["request"] for item in again["tape"]] == [item["request"] for item in saved["tape"]]
+
+
+def test_an_archive_cut_off_after_a_refusal_still_goes_back_to_the_recording(tmp_path, monkeypatch):
+    run = _refused_resume(tmp_path)
+    (run / "checkpoint-refused.json").write_text(json.dumps({"error": "CheckpointUnfaithful"}))
+    replace, moved = os.replace, []
+
+    def cut_off(source, target):
+        if len(moved) == 2:
+            raise KeyboardInterrupt
+        moved.append(Path(source).name)
+        return replace(source, target)
+
+    spec = json.loads((run / "spec.json").read_text())
+    spec["run_identity_seed"] = "seed"
+    (run / "spec.json").write_text(json.dumps(spec))
+    with monkeypatch.context() as patch:
+        patch.setattr(resume.os, "replace", cut_off)
+        with pytest.raises(KeyboardInterrupt):
+            resume.archive_attempt(resume.assess(run), tmp_path)
+    assert moved == ["wire", "checkpoint-refused.json"]
+
+    state = resume.assess(run)
+    assert state["tape_count"] == 3
+    resume.archive_attempt(state, tmp_path)
+    saved = json.loads((run / "spec.json").read_text())["resume"]
+    assert saved["previous_attempt"] == str(run / "attempts/1") and "checkpoint" not in saved
+
+
+def test_a_checkpoint_that_was_not_refused_can_be_used_again(tmp_path, monkeypatch):
+    chosen = {"dir": "checkpoint", "sends": 1}
+    monkeypatch.setattr(resume, "select_checkpoint", lambda *_args, **_kwargs: dict(chosen))
+    run = _refused_resume(tmp_path, unanswered=b'{"request": 2}')  # the same bytes as recorded
+    resume.archive_attempt(resume.assess(run), tmp_path)
+    saved = json.loads((run / "spec.json").read_text())["resume"]
+    assert saved["checkpoint"] == chosen and saved["previous_attempt"] == str(run / "attempts/2")
+    assert "checkpoint_refused" not in saved
+
+
+def _shifted_resume(tmp_path, *, own, failed=True):
+    """Attempt 1 answered send 1, send 2 failed, and its retry, send 3, was in flight when it stopped.
+
+    Attempt 2 restored the checkpoint after send 1, so its own send 2 is the recorded send 3.
+    ``own`` lists attempt 2's later sends as (request, answered). Without ``failed`` the numbers agree.
+    """
+    run = _refused_resume(tmp_path, unanswered=None)
+    first, live = run / "attempts/1/wire", run / "wire"
+    answer = (first / "0001.response.json").read_text()
+    for name in ("0002.response.json", "0003.response.json"):
+        (first / name).unlink()
+    (first / "0002.request.json").write_text(json.dumps({"request": 2}))
+    if failed:
+        (first / "0002.error.txt").write_text("the server closed the connection")
+        (first / "0003.request.json").write_text(json.dumps({"request": 2}))
+    else:
+        (first / "0003.request.json").unlink()
+    spec = json.loads((run / "spec.json").read_text())
+    pending = replay_tape.pending_request(first)
+    assert pending["send"] == (3 if failed else 2)
+    spec["resume"].update(tape=replay_tape.build(first, first.parent / "sends.jsonl"), pending=pending)
+    assert len(spec["resume"]["tape"]) == 1
+    (run / "spec.json").write_text(json.dumps(spec))
+    for number, (request, answered) in enumerate(own, start=2):
+        (live / f"{number:04d}.request.json").write_text(json.dumps(request))
+        if answered:
+            (live / f"{number:04d}.response.json").write_text(answer)
+    return run
+
+
+def _next_source(run, tmp_path, monkeypatch):
+    monkeypatch.setattr(resume, "select_checkpoint", lambda *_args, **_kwargs: None)
+    state = resume.assess(run)
+    resume.archive_attempt(state, tmp_path)
+    saved = json.loads((run / "spec.json").read_text())["resume"]
+    assert state["tape_count"] == len(saved["tape"])
+    return Path(saved["previous_attempt"]).name, len(saved["tape"]), "checkpoint_refused" in saved
+
+
+def test_an_attempt_that_went_past_the_recording_keeps_its_answers(tmp_path, monkeypatch):
+    # Its send 3 is a new request; the recorded send 3 is the one it answered as send 2.
+    run = _shifted_resume(tmp_path, own=[({"request": 2}, True), ({"request": 3}, False)])
+    assert _next_source(run, tmp_path, monkeypatch) == ("2", 2, False)
+
+
+def test_a_refusal_known_by_its_request_is_found_after_a_failed_send(tmp_path, monkeypatch):
+    run = _shifted_resume(tmp_path, own=[({"request": 2, "state": "wrong"}, False)])
+    assert _next_source(run, tmp_path, monkeypatch) == ("1", 1, True)
+
+
+def test_the_rebuilt_request_in_flight_is_not_a_refusal_after_a_failed_send(tmp_path, monkeypatch):
+    run = _shifted_resume(tmp_path, own=[({"request": 2}, False)])
+    assert _next_source(run, tmp_path, monkeypatch) == ("2", 1, False)
+
+
+def test_another_time_left_is_not_a_refused_checkpoint(tmp_path, monkeypatch):
+    text = "sandbox_seconds_remaining={} (about 1 minutes left, ~5 turns at your pace); next_action_admission=allowed"
+    run = _shifted_resume(tmp_path, own=[({"limits": text.format("80.5")}, False)], failed=False)
+    recorded = run / "attempts/1/wire/0002.request.json"
+    recorded.write_text(json.dumps({"limits": text.format("95.2")}))
+    assert replay_tape.with_recorded_countdown(
+        (run / "wire/0002.request.json").read_bytes(), recorded.read_bytes()) == recorded.read_bytes()
+    assert _next_source(run, tmp_path, monkeypatch) == ("2", 1, False)
+
+
+def test_another_served_model_name_is_not_a_refused_checkpoint(tmp_path, monkeypatch):
+    run = _shifted_resume(tmp_path, own=[({"model": "served", "request": 2}, False)], failed=False)
+    (run / "attempts/1/wire/0002.request.json").write_text(json.dumps({"model": "recorded", "request": 2}))
+    spec = json.loads((run / "spec.json").read_text())
+    spec["resume"]["model_swap"] = {"served": "served", "recorded": ["recorded"]}
+    (run / "spec.json").write_text(json.dumps(spec))
+    assert _next_source(run, tmp_path, monkeypatch) == ("2", 1, False)
+
+
+def test_a_verified_checkpoint_is_never_taken_for_refused(tmp_path, monkeypatch):
+    # The verified request failed when it was sent, and its retry was changed before it went out.
+    run = _shifted_resume(tmp_path, own=[({"request": 2}, False), ({"request": 2, "smaller": True}, False)])
+    (run / "wire/0002.error.txt").write_text("the server closed the connection")
+    (run / "engine.log").write_text('[sf] {"kind":"checkpoint_verified","send":2,"replayed":0}\n')
+    assert _next_source(run, tmp_path, monkeypatch) == ("2", 1, False)
+
+
+def test_a_refused_checkpoint_without_the_attempt_before_it_is_not_resumed(tmp_path):
+    run = _refused_resume(tmp_path)
+    (run / "checkpoint-refused.json").write_text("{}")
+    shutil.rmtree(run / "attempts/1")
+    with pytest.raises(resume.ResumeRefused, match="cannot be replayed"):
+        resume.assess(run)
+
+
+def test_a_refusal_known_only_by_its_exit_status_leaves_a_record(tmp_path):
+    reason = runner._checkpoint_refusal(tmp_path, runner.CHECKPOINT_REFUSED_EXIT)
+    assert "exit status 75" in reason
+    assert reason in runner._checkpoint_refusal(tmp_path)
 
 
 def test_archived_attempts_keep_diagnostics_without_checkpoint_payloads(tmp_path):

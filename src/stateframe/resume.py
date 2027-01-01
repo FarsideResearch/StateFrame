@@ -17,6 +17,7 @@ would only reproduce.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -34,7 +35,7 @@ from pathlib import Path
 from . import outcomes, profiles, replay_tape, workcopy
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 from .engine.kernel_tool_tape import TapeRecord, ToolTape, ToolTapeError
-from .storage_gc import _write_json_atomic
+from .storage_gc import ENV_REMOVAL_NAME, _write_json_atomic, remove_tree
 
 ENGINE_LOCK = ".engine.lock"
 RUN_LOCK = ".run.lock"
@@ -43,7 +44,8 @@ RUN_LOCK = ".run.lock"
 # root without the wire/ it proves (the next attempt would then retire a check it never ran).
 # send-starts.jsonl is archived with sends.jsonl, so each attempt's summary counts only its own
 # requests (in flight, failed or unreceipted).
-ATTEMPT_FILES = ("resume-pending-verified.json", "worker", "wire", "requests", "sends.jsonl",
+ATTEMPT_FILES = ("resume-pending-verified.json", "worker", "wire", "requests", "requests.pack.xz",
+                 "sends.jsonl",
                  "send-starts.jsonl",
                  "engine.log", "engine-result.json",
                  "child-traceback.txt", "summary.json", "final.diff", "tests-after.txt",
@@ -247,6 +249,51 @@ def _interrupted_archive(run: Path, spec: dict) -> Path | None:
 def _attempt_file(run: Path, archive: Path | None, name: str) -> Path:
     live = run / name
     return archive / name if archive is not None and not live.exists() else live
+
+
+def _refused_checkpoint(run: Path, archive: Path | None, resume: dict) -> bool:
+    """Whether the stopped attempt restored a checkpoint that did not rebuild the recorded requests."""
+    checkpoint = resume.get("checkpoint")
+    if not isinstance(checkpoint, dict) or not checkpoint.get("dir") or checkpoint.get("status") == "skipped":
+        return False
+    if _attempt_file(run, archive, replay_tape.REFUSAL_FILE).is_file():
+        return True
+    # A kill can come after the rebuilt request was recorded and before its refusal was. Then the replay's own
+    # comparison decides. It pairs requests by position: a failed send keeps its number, so numbers can shift.
+    try:
+        log = _attempt_file(run, archive, "engine.log")
+        if log.is_file() and any(line.startswith(b'[sf] {"kind":"checkpoint_verified"')
+                                 for line in log.read_bytes().splitlines()):
+            return False
+        wire, tape = _attempt_file(run, archive, "wire"), resume.get("tape") or []
+        own = len(replay_tape.build(wire, _attempt_file(run, archive, "sends.jsonl")))
+        in_flight = replay_tape.pending_records(resume.get("pending"))[max(0, own - len(tape)):]
+        recorded = replay_tape.Replayer(tape[own:], resume.get("model_swap"), strict=True,
+                                        pending=replay_tape.pending_batch(in_flight))
+        for item in replay_tape.pending_records(replay_tape.pending_request(wire)):
+            recorded.answer(Path(str(item["request"])).read_bytes(), route=item.get("route"),
+                            endpoint_identity=item.get("endpoint_identity"))
+        return recorded.diverged is not None
+    except (OSError, KeyError, replay_tape.TapeError):
+        return False  # damaged records are reported where the tape is built
+
+
+def _attempt_to_replay(run: Path, spec: dict, archive: Path | None) -> Path | None:
+    """The attempt before the stopped one, when that one refused its checkpoint and was not replayed yet.
+
+    A refused attempt holds only the restored part and a request from a state that is not the run's. Taken as
+    the recording, that request would be compared with itself, and the same checkpoint would pass.
+    """
+    resume = spec.get("resume")
+    if not isinstance(resume, dict) or not _refused_checkpoint(run, archive, resume):
+        return None
+    previous = resume.get("previous_attempt")
+    name = Path(previous).name if isinstance(previous, str) else ""
+    source = run / "attempts" / name
+    if not name.isdecimal() or source.is_symlink() or not (source / "wire").is_dir():
+        raise ResumeRefused("the last attempt refused its checkpoint, and the attempt before it is missing, so "
+                            "this run cannot be replayed; start a new run")
+    return source
 
 
 def _pending_marker_matches(wire_dir: Path, pending: dict[str, object],
@@ -898,11 +945,14 @@ def assess(run: Path, *, max_turns: int | None = None, model: str | None = None,
         raise ResumeRefused(f"the engine journal is damaged ({problem}); this run cannot be resumed")
     try:
         wire = _attempt_file(run, interrupted, "wire")
-        sends = _attempt_file(run, interrupted, "sends.jsonl")
-        own_tape = replay_tape.build(wire, sends, routes_required=bool(spec.get("routes")))
+        older = _attempt_to_replay(run, spec, interrupted)
+        source, archive = (run, interrupted) if older is None else (older, None)
+        source_wire = _attempt_file(source, archive, "wire")
+        sends = _attempt_file(source, archive, "sends.jsonl")
+        own_tape = replay_tape.build(source_wire, sends, routes_required=bool(spec.get("routes")))
         tape, _, _, _ = carry_forward_records(
-            spec, own_tape, None, wire,
-            diverged=_attempt_file(run, interrupted, "resume-divergence.json").exists(),
+            spec, own_tape, None, source_wire,
+            diverged=_attempt_file(source, archive, "resume-divergence.json").exists(),
             interrupted_archive_tape=_interrupted_archive_tape(run, spec) if interrupted is None else None)
         if spec.get("routes"):
             replay_tape.pending_request(wire, routes_required=True)
@@ -1184,6 +1234,10 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
             except (JournalError, OSError) as error:
                 raise ResumeRefused("journal publication could not be recovered") from error
     external = _tool_safety(run, spec, replay_external=replay_external) if restart_live else []
+    refused_before = None if restart_live or tape_from is not None else _attempt_to_replay(run, spec, interrupted)
+    if refused_before is not None:
+        # The user or a kill stopped the last resume before it replayed the run instead.
+        tape_from, use_checkpoint = refused_before, False
     if interrupted is None:
         interrupted_archive_tape = None if restart_live else _interrupted_archive_tape(run, spec)
         number = int(state["attempt"])
@@ -1196,6 +1250,8 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
         number = int(folder.name)
         # Preserve the first routed resume's conservative pending check once the wire was moved.
         interrupted_archive_tape = [] if (folder / "wire").is_dir() else None
+    with contextlib.suppress(OSError):  # the rest of a cut-off removal; checkpoints would store it again
+        remove_tree(run / ENV_REMOVAL_NAME)
     for name in ATTEMPT_FILES:
         source_path = run / name
         if source_path.exists():
@@ -1276,6 +1332,8 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
                           (spec.get("resume") or {}).get("archived_external_operations", [])),
                       **({"model_swap": swap} if isinstance(swap, dict) else {})}
     spec["resume"].update(timing or _resumed_time(tape, pending, source / "wire"))
+    if refused_before is not None:
+        spec["resume"]["checkpoint_refused"] = "the attempt before this one refused its checkpoint"
     if checkpoint is not None:
         spec["resume"]["checkpoint"] = checkpoint
     elif (run / "checkpoints").is_dir():

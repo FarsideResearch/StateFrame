@@ -49,10 +49,10 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.66"
-_OFF_RELEASE_COMMIT = "42f69c28b2f9edb6ade7df5287346f998e03e1eb"  # StateFrame 0.12.66
+_OFF_RELEASE_VERSION = "0.12.67"
+_OFF_RELEASE_COMMIT = "0a892d92a41477873b938649e491a5edcf1504a3"  # StateFrame 0.12.67
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_42f69c28"
+_OFF_WIRE_FIXTURE = "off_wire_main_0a892d92"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
@@ -65,10 +65,7 @@ _INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = ()
 # released spec. An "added" row gives the exact value of each new top-level key, which the released
 # spec must not have. Each row names its commit and must match at least once; clear the list
 # whenever the pin moves to a newer release.
-_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str] | dict[str, object]], ...] = (
-    # Names of the size settings that came from the shell; this comparison sets none of them.
-    ("StateFrame 0.12.67 settings kept on resume", "added", {"shell_settings": []}),
-)
+_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str] | dict[str, object]], ...] = ()
 
 
 def _apply_intended_spec_changes(released: dict) -> dict:

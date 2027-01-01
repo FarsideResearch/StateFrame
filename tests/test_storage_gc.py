@@ -6,10 +6,13 @@ import fcntl
 import hashlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from _timeouts import scaled
 from stateframe import storage_gc
@@ -542,6 +545,58 @@ def test_finished_run_cleanup_removes_read_only_checkpoint_and_env_trees(tmp_pat
     other = _finished_run(tmp_path, "other")
     _freeze(other / "checkpoints/0001/run/workspace")
     assert storage_gc.remove_checkpoints(other) and not (other / "checkpoints").exists()
+
+
+def test_an_interrupted_environment_removal_keeps_the_full_manifest(tmp_path, monkeypatch):
+    run = _finished_run(tmp_path, "cut")
+    site = run / "env/lib/python3.12/site-packages"
+    for index in range(6):
+        info = site / f"pkg{index}-1.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: pkg{index}\nVersion: 1.0\n")
+        (info / "RECORD").write_text("")
+    real = storage_gc.remove_tree
+
+    def cut_off(root):
+        for info in sorted(root.rglob("*.dist-info"))[:4]:
+            shutil.rmtree(info)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(storage_gc, "remove_tree", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        storage_gc.remove_run_env(run, require_finished=False)
+    monkeypatch.setattr(storage_gc, "remove_tree", real)
+    manifest = (run / "env-manifest.json").read_bytes()
+    names = {row["name"] for row in json.loads(manifest)["distributions"]}
+    assert {f"pkg{index}" for index in range(6)} <= names
+    assert storage_gc._artifact_reclaimable(run)["env"] > 0  # gc still lists what is left
+
+    assert storage_gc.remove_run_env(run, require_finished=False) > 0
+    assert (run / "env-manifest.json").read_bytes() == manifest
+    assert not (run / "env").exists() and not list(run.glob(".env-*"))
+    assert storage_gc.remove_run_env(run, require_finished=False) is None
+
+
+@pytest.mark.parametrize("source_python", [None, sys.executable])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_half_deleted_environment_never_replaces_its_recorded_manifest(tmp_path, recorded, source_python):
+    # What an earlier release leaves when it is stopped while deleting env/ in place.
+    run = _finished_run(tmp_path, "older")
+    (run / "env/pyvenv.cfg").unlink()
+    (run / "env/lib/python3.12/site-packages/kept-1.0.dist-info").mkdir(parents=True)
+    (run / "spec.json").write_text(json.dumps({"run_env_source_python": source_python}))
+    manifest = json.dumps({"distributions": [{"name": "gone", "version": "2.0"}, {"name": "kept", "version": "1.0"}]})
+    if recorded:
+        (run / "env-manifest.json").write_text(manifest)
+    if recorded or source_python:
+        assert storage_gc.remove_run_env(run, require_finished=False) == 1100
+        assert not (run / "env").exists()
+        written = (run / "env-manifest.json").read_text()
+        assert written == manifest if recorded else [d["name"] for d in json.loads(written)["distributions"]] == ["kept"]
+    else:  # nothing describes the environment, so it stays
+        with pytest.raises(OSError):
+            storage_gc.remove_run_env(run, require_finished=False)
+        assert (run / "env").exists()
 
 
 def test_gc_apply_reclaims_checkpoint_workspace_objects(tmp_path, monkeypatch):

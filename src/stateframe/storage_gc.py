@@ -37,6 +37,9 @@ _BLOB_CRC = struct.Struct(">I")
 _BLOB_PACK = "pack-0001.sfpk"
 _BLOB_INDEX = "pack-0001.idx"
 _BACKUP_NAME = "backups"
+ENV_REMOVAL_NAME = ".env-removing"  # env/ after its manifest is written, while its files go
+# Left by an interrupted journal append; resume.archive_attempt recovers them against events.jsonl.
+_JOURNAL_RECOVERY_INTENTS = (".journal-publication", ".journal-observer-report")
 
 
 def default_runs_home() -> Path:
@@ -305,7 +308,11 @@ def _fsync_directory(path: Path) -> None:
 
 def remove_run_env(run_dir: str | os.PathLike[str], *, keep: bool = False,
                    require_finished: bool = True) -> int | None:
-    """Write a recovery manifest, then drop env/. Return logical bytes removed."""
+    """Write a recovery manifest, then drop env/. Return logical bytes removed.
+
+    env/ is renamed before its files go. A removal that is cut off therefore never leaves a partial
+    env/ behind, which the next call would describe in the manifest instead of the full environment.
+    """
     run = Path(run_dir)
     if keep:
         return None
@@ -313,14 +320,31 @@ def remove_run_env(run_dir: str | os.PathLike[str], *, keep: bool = False,
         from .resume import run_finished_for_good
         if not run_finished_for_good(run):
             return None
-    env = run / "env"
+    env, removing = run / "env", run / ENV_REMOVAL_NAME
+    size = None
+    if removing.is_dir() and not removing.is_symlink():  # an earlier removal was cut off
+        size = _logical_tree_bytes(removing)
+        remove_tree(removing)
     if not env.exists() and not env.is_symlink():
-        return None
-    manifest = build_env_manifest(run)
-    _write_json_atomic(run / "env-manifest.json", manifest)
-    size = int(manifest["byte_count"])
-    remove_tree(env)
-    return size
+        return size
+    if not env.is_symlink() and not (env / "pyvenv.cfg").exists() and _env_manifest_recorded(run):
+        # Earlier releases deleted env/ in place, and that was cut off. The manifest written before it
+        # describes the whole environment; a new one would describe only what is left.
+        manifest = {"byte_count": _env_size(env)[0]}
+    else:
+        manifest = build_env_manifest(run)
+        _write_json_atomic(run / "env-manifest.json", manifest)
+    os.rename(env, removing)
+    remove_tree(removing)
+    return int(manifest["byte_count"]) + (size or 0)
+
+
+def _env_manifest_recorded(run: Path) -> bool:
+    try:
+        manifest = json.loads((run / "env-manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and isinstance(manifest.get("distributions"), list)
 
 
 def _measurement_api():
@@ -353,13 +377,19 @@ def seal_measurements(run_dir: str | os.PathLike[str], *, printer=print) -> None
     except Exception as error:
         printer(f"warning: measurement storage could not load: {type(error).__name__}: {error}")
         return
+    from .resume import run_finished_for_good
+
     for directory in sorted(root.iterdir()):
         if directory.is_symlink() or not directory.is_dir():
             continue
+        if (any(os.path.lexists(directory / name) for name in _JOURNAL_RECOVERY_INTENTS)
+                and not run_finished_for_good(run)):
+            continue  # resume must first repair this interrupted append in the plain journal
         try:
             result = measurement.seal_measurement_run(directory)
             if result.get("sealed") is False:
                 printer(f"warning: measurement journal {directory.name} was not sealed: {result.get('reason')}")
+                continue
         except Exception as error:
             printer(f"warning: measurement journal {directory.name} was not sealed: "
                     f"{type(error).__name__}: {error}")
@@ -564,9 +594,9 @@ def _measurement_inventory(run_dir: Path) -> tuple[int, int]:
 
 def _artifact_reclaimable(run_dir: Path) -> dict[str, int]:
     result = {name: 0 for name in ARTIFACTS}
-    env = run_dir / "env"
-    if env.is_dir() and not env.is_symlink():
-        result["env"] = _logical_tree_bytes(env)
+    for env in (run_dir / "env", run_dir / ENV_REMOVAL_NAME):
+        if env.is_dir() and not env.is_symlink():
+            result["env"] += _logical_tree_bytes(env)
     checkpoints = run_dir / "checkpoints"
     if checkpoints.is_dir() and not checkpoints.is_symlink():
         result["checkpoints"] = _logical_tree_bytes(checkpoints)

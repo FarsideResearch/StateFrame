@@ -140,18 +140,21 @@ class _LineCounter:
 
     def count(self, path: Path) -> int:
         try:
-            info = path.stat()
+            stream = path.open("rb")
         except FileNotFoundError:
             self._identity = None
             self._offset = 0
             self._lines = 0
             return -1
-        identity = (info.st_dev, info.st_ino)
-        if identity != self._identity or info.st_size < self._offset:
-            self._identity = identity
-            self._offset = 0
-            self._lines = 0
-        with path.open("rb") as stream:
+        # Inspect the opened file, not the path: a resume moves the journal into its attempt folder
+        # while the monitor samples, so the path can vanish or be replaced between two calls.
+        with stream:
+            info = os.fstat(stream.fileno())
+            identity = (info.st_dev, info.st_ino)
+            if identity != self._identity or info.st_size < self._offset:
+                self._identity = identity
+                self._offset = 0
+                self._lines = 0
             stream.seek(self._offset)
             appended = stream.read()
         self._offset += len(appended)

@@ -828,8 +828,8 @@ def test_budget_stop_hint_keeps_turn_limit_and_object_error(
     summary = runner._execute(options, 0.0, output.append, run, work, spec)
 
     assert summary["runtime_outcome"] == "budget_stop"
-    assert (f"stopped before finishing; continue it with: stateframe resume {run} "
-            "--max-turns <more>") in output
+    hint = output.index(f"stopped before finishing; continue it with: stateframe resume {run} --max-turns <more>")
+    assert output[hint + 1].startswith("Compacting the run's records") and "Ctrl-C" in output[hint + 1]
     saved = json.loads((run / "summary.json").read_text(encoding="utf-8"))
     assert saved["engine_terminal"]["error"] == {"message": "step limit reached"}
 
@@ -912,6 +912,7 @@ def test_out_of_scope_classification_on_genuine_submission_has_no_resume_hint(
     )["result"]
     assert engine_result["result"] == "SUBMITTED"
     assert not any("stopped before finishing; continue it with:" in line for line in output)
+    assert not any(line.startswith("Compacting") for line in output)
 
     saved_summary = (run / "summary.json").read_bytes()
     assert not outcomes.resume_hint_applies(summary)

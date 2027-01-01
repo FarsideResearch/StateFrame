@@ -18,6 +18,7 @@ from stateframe import send1_probe_cache as probes
 from stateframe.endpoint import Endpoint
 from stateframe.engine import kernel_checkpoint as checkpoint
 from stateframe.engine.kernel_request_auth_identity import protected_home_identity
+from stateframe.request_records import list_request_records, read_request_record
 from stateframe.scripted_endpoint import Script, serve
 
 
@@ -209,7 +210,7 @@ threading.setprofile(reject_live_validation)
         finally:
             server.shutdown()
 
-    assert marker.is_file()
+    assert list_request_records(run_dir) == ["0001.json"]
     assert "seeded first request validation failure" in (run_dir / "engine.log").read_text()
     assert not script.requests
     assert not (run_dir / "wire" / "0001.request.json").exists()
@@ -270,14 +271,14 @@ def test_runner_first_request_releases_host_writer_and_next_launch_hits(tmp_path
                 run_dir=path, check_cmd="true", test_python=sys.executable,
                 tool_settings=runner.ToolSettings(shell="off", run_env=False), quiet=True),
                 printer=lambda _line: None)
-            return ((path / "requests" / "0001.json").read_bytes(),
+            return (read_request_record(path, "0001.json"),
                     (path / "wire" / "0001.request.json").read_bytes())
 
         try:
             first = run(cold)
             assert published == [probes.ENGINE_VERSION]
             assert not checked
-            marker_time = (cold / "requests" / "0001.json").stat().st_mtime_ns
+            marker_time = (cold / "wire" / "0001.request.json").stat().st_mtime_ns
             entries = list((home / probes._DIRECTORY).glob("*.json"))
             assert len(entries) >= 2  # the engine also publishes its registration
             assert all(entry.stat().st_mtime_ns >= marker_time for entry in entries)

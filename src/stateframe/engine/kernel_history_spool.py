@@ -4,6 +4,11 @@ Records/index nodes are append-only. Forked checkpoint writers keep their root
 while the parent appends. Files live in the run directory and are unlinked and
 owned by the spool. Checkpoints store verified incremental blocks, never paths
 to temporary files as history authority.
+
+The newest partial leaf stays in memory (``_tail``) and is written once, when its
+64 references are complete. Writing it on every append left one dead index path
+per record in the file: 162 MB of a 194 MB spool in one measured 134-request run.
+The tail is authority exactly like the in-memory root, so snapshots carry it.
 """
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ import os
 import pickle
 import struct
 import tempfile
+import zlib
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from operator import index as integer_index
@@ -24,6 +30,10 @@ _ENTRY_SIZE = 48
 _EMPTY = bytes(64 * _ENTRY_SIZE)
 _ZERO = (0, bytes(32), 0)
 _NODE_CACHE_SIZE = 256
+_LEAF_ROWS = 64
+# Records are pickles (first byte 0x80), so a zlib stream (0x78) is unambiguous.
+_ZLIB_LEAD = 0x78
+_COMPRESS_MIN_BYTES = 4096
 # Process-wide count of HistorySpool pickles that fell back to a full image
 # instead of reduce_spool's chunked checkpoint form (MEMGROW2 fold review).
 FULL_IMAGE_REDUCTIONS = 0
@@ -70,7 +80,7 @@ def _restore_history(records):
 
 
 def restore_image(cls, blocks, snapshot):
-    directory, root, height, length, end, _lineage = snapshot
+    directory, root, height, length, end, _lineage, tail = snapshot
     result = cls(directory=directory)
     try:
         position = 0
@@ -81,9 +91,12 @@ def restore_image(cls, blocks, snapshot):
             raise OSError('history checkpoint image length mismatch')
         result._root, result._height = root, height
         result._length, result._end = length, end
+        if len(tail) != (length % _LEAF_ROWS) * _ENTRY_SIZE:
+            raise OSError('history checkpoint tail length mismatch')
+        result._tail = bytearray(tail)
         # Independent restores/deepcopies may diverge in the same process.
         # Each gets a new chunk lineage; subsequent live saves remain incremental.
-        if length:
+        if length >= _LEAF_ROWS:
             result._node(root, leaf=height == 0)  # authenticate before publication
         if legacy() and not getattr(cls, '_memfix_forced', False):
             values = [pickle.loads(result._encoded(i)) for i in range(length)]
@@ -96,7 +109,12 @@ def restore_image(cls, blocks, snapshot):
 
 
 class HistorySpool(Sequence):
-    """Detached values, at most 256 branch nodes and one scan leaf resident."""
+    """Detached values, at most 256 branch nodes, one scan leaf and the tail resident."""
+
+    # Subclasses holding large, rarely read records may store them deflated. Off by default: small
+    # records shrink better in the checkpoint's own block compression, and one owner scans its raw image.
+    _compress_records = False
+    _compress_new = True  # an instance may still read deflated records but store new ones as they are
 
     def __init__(self, directory=None):
         self._owned_directory = None
@@ -119,6 +137,7 @@ class HistorySpool(Sequence):
         self._root = _ZERO
         self._height = 0
         self._length = 0
+        self._tail = bytearray()  # references of rows [length - length % 64, length)
         self._nodes = OrderedDict()
         self._leaf_reference, self._leaf_node = _ZERO, _EMPTY
         self._writer_pid = os.getpid()
@@ -245,26 +264,51 @@ class HistorySpool(Sequence):
                     self._nodes.popitem(last=False)
         return node
 
-    def _replace(self, reference, height: int, index: int, value):
+    def _replace(self, reference, height: int, index: int, value, level: int = 0):
+        """Rewrite the path to ``index`` so its entry at ``level`` (0: a record, 1: a leaf) is ``value``."""
         node = bytearray(self._node(reference, cache=False))
         slot = ((index >> (height * 6)) & 63) * _ENTRY_SIZE
         previous = struct.unpack_from(_ENTRY, node, slot)
-        child = self._replace(previous, height - 1, index, value) if height else value
+        child = self._replace(previous, height - 1, index, value, level) if height > level else value
         struct.pack_into(_ENTRY, node, slot, *child)
         self._nodes.pop(reference, None)  # do not retain obsolete path versions
         if reference == self._leaf_reference:
             self._leaf_reference, self._leaf_node = _ZERO, _EMPTY
         return self._write(node)
 
+    def _store_form(self, encoded: bytes) -> bytes:
+        if self._compress_records and self._compress_new and len(encoded) >= _COMPRESS_MIN_BYTES:
+            packed = zlib.compress(encoded, 1)
+            if len(packed) < len(encoded):
+                return packed
+        return encoded
+
+    def _record(self, reference) -> bytes:
+        stored = self._read(reference)
+        if self._compress_records and stored[:1] == bytes((_ZLIB_LEAD,)):
+            try:
+                return zlib.decompress(stored)
+            except zlib.error as error:
+                raise OSError('history spool record is damaged') from error
+        return stored
+
     def _append_encoded(self, encoded: bytes):
-        root, height = self._root, self._height
-        if self._length == 1 << ((height + 1) * 6):
-            node = bytearray(_EMPTY)
-            struct.pack_into(_ENTRY, node, 0, *root)
-            root, height = self._write(node), height + 1
-        record = self._write(encoded)
-        root = self._replace(root, height, self._length, record)
-        self._root, self._height = root, height
+        # State changes only after every write succeeded: a full disk leaves the history as it was.
+        tail = self._tail + struct.pack(_ENTRY, *self._write(self._store_form(encoded)))
+        if len(tail) == len(_EMPTY):
+            root, height, start = self._root, self._height, self._length + 1 - _LEAF_ROWS
+            leaf = self._write(tail)
+            if not start:
+                root = leaf
+            else:
+                if start == 1 << ((height + 1) * 6):
+                    node = bytearray(_EMPTY)
+                    struct.pack_into(_ENTRY, node, 0, *root)
+                    root, height = self._write(node), height + 1
+                root = self._replace(root, height, start, leaf, level=1)
+            self._root, self._height = root, height
+            tail = bytearray()
+        self._tail = tail
         self._length += 1
 
     def append(self, value):
@@ -276,17 +320,27 @@ class HistorySpool(Sequence):
         # (receipt history) answer that from live, possibly mutated state.
         # Writer check first so a forked child is refused even for identical rows.
         self._assert_writer()
-        if self._read(self._position(index, self._root, self._height)) == encoded:
+        if self._record(self._position(index, self._view())) == encoded:
             return
-        record = self._write(encoded)
-        self._root = self._replace(self._root, self._height, index, record)
+        record = self._write(self._store_form(encoded))
+        start = self._length - self._length % _LEAF_ROWS
+        if index >= start:
+            struct.pack_into(_ENTRY, self._tail, (index - start) * _ENTRY_SIZE, *record)
+        else:
+            self._root = self._replace(self._root, self._height, index, record)
 
     def extend(self, values):
         for value in values:
             self.append(value)
 
-    def _position(self, index: int, root, height: int):
-        reference = root
+    def _view(self):
+        """The immutable (root, height, tail start, tail) one read or one iteration resolves against."""
+        return self._root, self._height, self._length - self._length % _LEAF_ROWS, self._tail
+
+    def _position(self, index: int, view):
+        reference, height, start, tail = view
+        if index >= start:
+            return struct.unpack_from(_ENTRY, tail, (index - start) * _ENTRY_SIZE)
         for level in range(height, -1, -1):
             reference = struct.unpack_from(_ENTRY, self._node(reference, leaf=level == 0),
                                            ((index >> (level * 6)) & 63) * _ENTRY_SIZE)
@@ -295,7 +349,7 @@ class HistorySpool(Sequence):
         return reference
 
     def _encoded(self, index: int) -> bytes:
-        return self._read(self._position(index, self._root, self._height))
+        return self._record(self._position(index, self._view()))
 
     def __getitem__(self, index):
         if isinstance(index, slice):
@@ -313,9 +367,11 @@ class HistorySpool(Sequence):
         return index
 
     def __iter__(self) -> Iterator:
-        root, height, length = self._root, self._height, len(self)
+        length = len(self)
+        *tree, tail = self._view()
+        view = (*tree, bytes(tail))  # rows replaced or appended while scanning stay out of this scan
         for index in range(length):
-            encoded = self._read(self._position(index, root, height))
+            encoded = self._record(self._position(index, view))
             with _spool_span('history_spool_decode'):
                 value = pickle.loads(encoded)
             yield value
@@ -326,7 +382,7 @@ class HistorySpool(Sequence):
         return len(self) == len(other) and all(a == b for a, b in zip(self, other))
 
     def _snapshot(self):
-        return self._directory, self._root, self._height, len(self), self._end, self._lineage
+        return self._directory, self._root, self._height, len(self), self._end, self._lineage, bytes(self._tail)
 
     def __reduce_ex__(self, protocol):
         from kernel_history_checkpoint import reduce_spool
