@@ -274,8 +274,9 @@ def test_native_grep_never_claims_attribute_absent(tmp_path: Path, monkeypatch, 
             assert absence not in reply.lower(), reply
     assert any("shop/pricing/rules.py:2:    cart.minimum_spend = 25" in reply for reply in searches)
     assert any("no hits" in reply.lower() and "literal" in reply for reply in searches)
-    scoped = [reply for reply in searches if "pattern='qualifies'" in reply and "/tests'" in reply]
+    scoped = [reply for reply in searches if "pattern='qualifies' scope='tests'" in reply]
+    assert not [reply for reply in searches if str(tmp_path) in reply], "a reply shows a host path"
     assert scoped and all("shop/pricing/rules.py" not in reply for reply in scoped), searches
-    assert any("pattern='def qualifies(basket)'" in reply and "/shop/pricing'" in reply
+    assert any("pattern='def qualifies(basket)' scope='shop/pricing'" in reply
                and "shop/pricing/rules.py:1" in reply and "def qualifies(cart)" in reply
                for reply in searches), searches

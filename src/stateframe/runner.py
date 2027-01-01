@@ -1930,6 +1930,12 @@ SHELL_SETTINGS = frozenset({
 })
 
 
+# Also taken from the shell, but written into the run's environment without a source of their own.
+UNMARKED_SHELL_SETTINGS = (*CONTEXT_ENV_NAMES, *HERO_SIZING_ENV, *PARALLEL_TIMING_SETTINGS, PLAIN_WALL_SETTING,
+                           "STATEFRAME_EXEC_RPC_SECONDS", "REACT_REASONING_EFFORT",
+                           "REACT_SIDE_CALL_REASONING_EFFORT")
+
+
 def ignored_shell_settings(environ=None) -> list[str]:
     from .config.resolver import LEGACY_PLAIN_BUDGET_ENV
 
@@ -3020,6 +3026,9 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         **({"skills_measurements": measurements} if measurements is not None else {}),
         "environment": environment,
         "environment_sources": environment_sources,
+        # Names only. A continued run keeps these values; every other size is a default of the release.
+        "shell_settings": [name for name in UNMARKED_SHELL_SETTINGS
+                           if name in environment and os.environ.get(name, "").strip()],
         **({"schedule_witness": host_schedule_witness} if host_schedule_witness is not None else {}),
         # Recorded on every new spec (default on); specs without the key (older runs) keep last-capture delivery.
         "best_checkpoint": host_best_checkpoint if host_best_checkpoint is not None else BEST_CHECKPOINT_DEFAULT,
@@ -3066,6 +3075,7 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
             "max_turns": options._capsule.max_turns, "files": len(options._capsule.files),
             "capsule_sha256": hashlib.sha256(capsule).hexdigest(),
             **({"failed_checks": options._capsule.failed_checks} if options._capsule.failed_checks else {}),
+            **({"outside_calls": options._capsule.outside_calls} if options._capsule.outside_calls else {}),
             **({"seconds_left": options.timeout_s} if options.timeout_s is not None else {})}
     if options._send1_wave4:
         spec[_STARTUP_SPEC_KEY] = True
@@ -3519,7 +3529,9 @@ def _resolve_routes(options: RunOptions) -> routes.RouteTable:
     profile_routes = snapshot["routes"] if snapshot is not None else profiles.load_routes(options.profile)
     table = routes.resolve(_route_defaults(options), cli=options.route_cli, file=options.routes_file,
                            profile=profile_routes, recorded=options._recorded_routes,
-                           recorded_default=options._recorded_route_default, environ=environment)
+                           recorded_default=options._recorded_route_default, environ=environment,
+                           # A run that started without routes must not send code to a server of today's settings.
+                           ambient=options._capsule is None)
     options._route_accounting = routes.accounting_config(table)
     return table
 
@@ -6151,6 +6163,10 @@ def _restore_run_configuration(resume):
                     raise resume_module.ResumeRefused(str(error)) from error
                 for path in changed_files(record):
                     print(f"configuration file changed: {path}. Using the recorded settings.", file=sys.stderr)
+                from .kept_settings import sizes_in_shell
+
+                # A server with other slots needs the sizes of this shell, which the recorded settings hide.
+                kwargs["_sizes_today"] = sizes_in_shell()
                 scope.enter_context(carrier_scope(environment))
 
             if (endpoint_url or api_key_env) and isinstance(spec, dict) and spec.get("chat_url") and spec.get("model"):
@@ -6169,7 +6185,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
                 route_cli: list[str] | None = None, routes_file: Path | None = None,
                 _yolo_cli: bool = False, host_authorization: bool = False,
                 _execution_boundary: Boundary | None = None,
-                _recorded_spec: object = None,
+                _recorded_spec: object = None, _sizes_today: dict[str, str] | None = None,
                 printer=print) -> dict[str, object]:
     """Continue an interrupted run in place (see ``stateframe.resume``).
 
@@ -6246,7 +6262,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
         try:
             refuse_if_moved_on(stopped)
             return run_continuation.start(capsule, endpoint=endpoint, model=model, timeout_s=timeout_s,
-                                          printer=printer, quiet=quiet, keep_checkpoints=keep_checkpoints,
+                                          printer=printer, sizes_today=_sizes_today, quiet=quiet, keep_checkpoints=keep_checkpoints,
                                           keep_run_env=keep_run_env)
         finally:
             lock.close()

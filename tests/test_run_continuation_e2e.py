@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+from dataclasses import replace
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import test_resume_keeps_saved_work as stopped
@@ -132,3 +137,54 @@ def test_a_module_that_became_a_package_continues(tmp_path):
         "pkg/core/__init__.py"]
     # A stop before the first request has no recorded countdown, so the time given to this run is kept with it.
     assert json.loads((run / "spec.json").read_text())["continued_from"]["seconds_left"] == 900
+
+
+def _limits(run) -> tuple[object, ...]:
+    """The sizes the engine was given, and what the first request asked the server for."""
+    spec = json.loads((run / "spec.json").read_text())
+    body = json.loads((run / "wire/0001.request.json").read_text())
+    return (*(spec["environment"].get(f"STATEFRAME_{name}") for name in ("CONTEXT_TOKENS", "PROMPT_BUDGET")),
+            spec["reasoning_budgets"]["reasoning_budget_tokens"]["value"], body.get("reasoning_budget_tokens"),
+            body.get("max_tokens"))
+
+
+@pytest.mark.parametrize("settings_file,moved", [(False, False), (True, False), (True, True)],
+                         ids=["shell", "settings file", "settings file, moved"])
+def test_a_continued_run_sends_the_limits_of_the_first_shell(tmp_path, monkeypatch, settings_file, moved):
+    """SF_OLD_RELEASE names the source tree of an older release to start the run with; without it the record is changed."""
+    old_release = os.environ.get("SF_OLD_RELEASE")
+    sizes = {"STATEFRAME_CONTEXT_TOKENS": "65536", "STATEFRAME_PROMPT_BUDGET": "24000"}
+    flags = ("--reasoning-budget-tokens", "1024")
+    if settings_file:
+        (tmp_path / "settings.toml").write_text("[model]\nreasoning_budget_tokens = 1024\n[context]\n"
+                                                "context_tokens = 65536\nprompt_budget_tokens = 24000\n")
+        sizes, flags = {}, ("--config", str(tmp_path / "settings.toml"))
+    scenario = stopped.enginecheck.Scenario(
+        files=stopped.FILES, task="Fix add and mul in pkg/core.py so the tests pass.", steps=[stopped.FIRST, stopped.READ],
+        max_turns=2, switches=sizes, cli_args=flags)
+    trace = stopped.enginecheck.run(scenario, tmp_path, source_root=Path(old_release) if old_release else None)
+    if not old_release:
+        other_release(trace.run_dir)
+    before = _limits(trace.run_dir)
+    assert before[:4] == ("65536", "24000", 1024, 1024)
+    if not moved:
+        port = urlsplit(json.loads((trace.run_dir / "spec.json").read_text())["chat_url"]).port
+        monkeypatch.setattr(stopped, "ThreadingHTTPServer", lambda address, handler: ThreadingHTTPServer(
+            (address[0], port), handler))
+    trace = replace(trace, switches={"STATEFRAME_PROMPT_BUDGET": "18000", "REACT_REASONING_BUDGET_TOKENS": "77"})
+    output = stopped.resume(trace, [stopped.SECOND, *DONE], 8)
+    run = continued(trace.run_dir)
+    assert json.loads((run / "summary.json").read_text())["engine_result"] == "SUBMITTED", output[-3000:]
+    after = _limits(run)
+    assert after[:4] == ("65536", "18000" if moved else "24000", 1024, 1024), output[-3000:]
+    assert moved or after == before, output[-3000:]
+    assert ("so these come from your shell: STATEFRAME_PROMPT_BUDGET" in output) is moved
+    assert "18000" not in output and "24000" not in output, "names only"
+    first, second = (json.loads((path / "spec.json").read_text())["environment"] for path in (trace.run_dir, run))
+    # Its own folders and ids differ. Everything else must be equal, unless the release itself changed.
+    changed = {name: (first.get(name), second.get(name)) for name in first.keys() | second.keys()
+               if first.get(name) != second.get(name) and str(trace.run_dir) not in str(first.get(name))
+               and str(run) not in str(second.get(name))}
+    print("differences:", changed)
+    if not old_release and not moved:
+        assert not {name for name in changed if name != "REACT_STEPS" and "IDENTITY" not in name}, changed

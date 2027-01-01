@@ -1,5 +1,10 @@
 """Class killer: every page the model just read is on the next request's final wire bytes.
 
+A page that does not fit whole may be cut only if the request says so, shows the exact start of
+the page and gives a cursor that continues right after it. If nothing of the page is shown, the
+cursor has to start at its first character. The saved request below is such a cut from this
+replay. Its altered copies show that every other loss still fails.
+
 Recorded from a hosted run (provider without /tokenize, 82,026-byte request cap). The model
 read a file, and the very next request it was sent no longer carried those bytes. The menus,
 system prompt, StateFrame panels and task filled the protected budget, the diet could not
@@ -18,7 +23,6 @@ import json
 import os
 import sys
 import tarfile
-import time
 from pathlib import Path
 
 import pytest
@@ -141,14 +145,107 @@ _LEGACY_OFF_GAP = pytest.mark.xfail(
     pytest.param(38, "on", id="protected-over-cap-on"),
 ])
 def test_just_read_pages_reach_the_next_final_wire(tmp_path: Path, turns: int, allocator: str) -> None:
-    started = time.monotonic()
     run_dir = _replay(tmp_path, turns, allocator)
     violations, checked = missing_reads(run_dir)
     assert checked, "the replay committed no read pages to check"
     assert not violations, (
         f"{len(violations)} of {checked} just-read pages were absent from the next request's "
-        f"final wire bytes ({time.monotonic() - started:.0f}s):\n"
+        "final wire bytes:\n"
         + "\n".join(v.describe() for v in violations[:10]))
+
+
+def _saved_cut() -> tuple[str, dict]:
+    """The read page and the next request, as recorded at request 36 of the replay above."""
+    with gzip.open(CASE / "cut-page-request.json.gz", "rt", encoding="utf-8") as source:
+        saved = json.load(source)
+    return saved["observation"], saved["request"]
+
+
+def _audit(tmp_path: Path, observation: str, request: dict) -> tuple[list, int]:
+    """Run the replay's own audit on a journal with one read and the request after it."""
+    journal = tmp_path / "run" / "worker" / "measurement-runs" / "saved" / "events.jsonl"
+    journal.parent.mkdir(parents=True)
+    payload = json.dumps(request)
+    events = [
+        {"kind": "observation_committed", "sequence": 1, "observation": {"observation": observation}},
+        {"kind": "request_submitted", "sequence": 2, "request_id": "next", "payload_utf8": payload,
+         "payload_hash": "sha256:" + hashlib.sha256(payload.encode()).hexdigest()},
+    ]
+    journal.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    return missing_reads(tmp_path / "run")
+
+
+def test_a_cut_page_with_its_notice_and_cursor_is_not_lost(tmp_path: Path) -> None:
+    observation, request = _saved_cut()
+    assert _audit(tmp_path, observation, request) == ([], 1)
+
+
+_REVISION = "3468c69695a6fe20b74297dbf160dc98052d35597fd44e6c13153b6552ae6258"
+_NOTICE_LINE = "[Source read degraded for request size]\n"
+_PREFIX_LINE = "Captured source prefix:\n"
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda reply: "", id="page-gone"),
+    pytest.param(lambda reply: reply[:reply.index(_PREFIX_LINE)], id="notice-without-text"),
+    pytest.param(lambda reply: reply.removeprefix(_NOTICE_LINE), id="notice-removed"),
+    pytest.param(lambda reply: reply[reply.index(_PREFIX_LINE) + len(_PREFIX_LINE):], id="only-the-text"),
+    pytest.param(lambda reply: reply.replace("import zlib\n", ""), id="line-missing-in-the-middle"),
+    pytest.param(lambda reply: reply.replace("import zlib\n", "import bz2\n"), id="line-changed"),
+    pytest.param(lambda reply: reply.replace("import json\nimport zlib\n", "import zlib\nimport json\n"),
+                 id="lines-swapped"),
+    pytest.param(lambda reply: reply.replace(_PREFIX_LINE + '"""', _PREFIX_LINE), id="start-missing"),
+    pytest.param(lambda reply: reply[:-1], id="character-lost-before-the-cursor"),
+    pytest.param(lambda reply: reply.replace(":23:12", ":24:0"), id="cursor-skips-a-line-end"),
+    pytest.param(lambda reply: reply.replace(":23:12", ":23:13"), id="cursor-skips-a-character"),
+    pytest.param(lambda reply: reply.replace(":23:12", ":22:12"), id="cursor-goes-back"),
+    pytest.param(lambda reply: reply.replace(":23:12", ":23:12:119"), id="cursor-ends-before-the-page"),
+    pytest.param(lambda reply: reply.replace(_REVISION, "0" * 64), id="cursor-of-another-revision"),
+    pytest.param(lambda reply: reply.replace('path="src/savedlab/journal.py"', 'path="src/savedlab/cli.py"'),
+                 id="cursor-of-another-file"),
+    pytest.param(lambda reply: reply.replace(f'cursor="read1:{_REVISION}:23:12", ', ""), id="no-cursor"),
+])
+def test_any_other_loss_of_a_page_still_fails(tmp_path: Path, change) -> None:
+    observation, request = _saved_cut()
+    reply = request["messages"][-2]
+    changed = change(reply["content"])
+    assert changed != reply["content"], "the change did not apply"
+    reply["content"] = changed
+    violations, checked = _audit(tmp_path, observation, request)
+    assert checked == 1
+    assert [(lost.path, lost.lines) for lost in violations] == [("src/savedlab/journal.py", (1, 120))]
+
+
+# The tool reply at request 36 of the same replay since 0.12.67: no room for any of the page.
+_LEFT_OUT = (f'{_NOTICE_LINE}Continue with: read(cursor="read1:{_REVISION}:1:0", '
+             'max_chars=2560, max_lines=120, path="src/savedlab/journal.py").')
+
+
+def test_a_page_left_out_with_its_notice_and_first_character_is_not_lost(tmp_path: Path) -> None:
+    observation, request = _saved_cut()
+    request["messages"][-2]["content"] = _LEFT_OUT
+    assert _audit(tmp_path, observation, request) == ([], 1)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    pytest.param(_NOTICE_LINE, "", id="notice-missing"),
+    pytest.param("src/savedlab/journal.py", "src/savedlab/cli.py", id="another-file"),
+    pytest.param(_REVISION, "0" * 64, id="another-revision"),
+    pytest.param(":1:0", ":1:1", id="another-start"),
+])
+def test_a_page_left_out_without_the_right_notice_still_fails(tmp_path: Path, old: str, new: str) -> None:
+    observation, request = _saved_cut()
+    assert _LEFT_OUT.count(old) == 1
+    request["messages"][-2]["content"] = _LEFT_OUT.replace(old, new)
+    violations, checked = _audit(tmp_path, observation, request)
+    assert checked == 1
+    assert [(lost.path, lost.lines) for lost in violations] == [("src/savedlab/journal.py", (1, 120))]
+
+
+def test_a_cut_notice_the_model_wrote_itself_does_not_count(tmp_path: Path) -> None:
+    observation, request = _saved_cut()
+    request["messages"][-2]["role"] = "assistant"
+    assert len(_audit(tmp_path, observation, request)[0]) == 1
 
 
 def test_auditor_counts_source_lines_and_ignores_read_notices() -> None:

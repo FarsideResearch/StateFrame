@@ -52,6 +52,7 @@ class Capsule:
     kept_deletions: tuple[str, ...] = ()
     live_tree: Path | None = None
     timing: dict[str, float] = field(default_factory=dict)
+    outside_calls: list[dict[str, object]] = field(default_factory=list)
     failed_checks: dict[str, object] = field(default_factory=dict)  # see generated_checks.failures
 
     def encoded(self) -> bytes:
@@ -522,9 +523,15 @@ def _chat_facts(spec: Mapping[str, object]) -> object:
     return facts
 
 
+def _had_shell(spec: Mapping[str, object]) -> bool:
+    settings = spec.get("tool_settings")
+    return not isinstance(settings, Mapping) or settings.get("shell") != "off"
+
+
 def _session_context(files: Mapping[str, bytes | None], parent: Path, turns: int, replies: list[dict],
                      external: list[dict[str, str]], unfinished: bool, chat: object = None,
-                     kept_deletions: Sequence[str] = (), failed_checks: Mapping[str, object] | None = None) -> str:
+                     kept_deletions: Sequence[str] = (), failed_checks: Mapping[str, object] | None = None,
+                     shell: bool = True) -> str:
     """The facts the model gets, in the channel chat already uses for earlier work in a session."""
     note = next((text.strip() for message in reversed(replies)
                  if isinstance(text := message.get("content"), str) and text.strip()), "")
@@ -537,6 +544,9 @@ def _session_context(files: Mapping[str, bytes | None], parent: Path, turns: int
                                   for name, data in sorted(files.items())},
         "last_actions_of_the_earlier_attempt": _recent_actions(replies),
     }
+    if shell:
+        facts["gone_with_the_earlier_attempt"] = ("Its shell: installed packages, variables, working directory and "
+                                                  "background jobs. Install or start again what you still need.")
     carried = failed_checks or {}
     failed = generated_checks.still_failing(carried)
     more = max(0, len(failed) - MAX_FAILED_CHECKS) + int(carried.get("not_carried") or 0)
@@ -561,7 +571,13 @@ def _session_context(files: Mapping[str, bytes | None], parent: Path, turns: int
     if kept_deletions:
         facts["files_it_may_have_deleted_or_moved"] = list(kept_deletions)  # they are still there
     if external:
-        facts["outside_operations_already_run"] = [f"{item['tool']} ({item['call_id']})" for item in external]
+        known = [f"{item['tool']} ({item['call_id']})" for item in external if "uncertain" not in item]
+        cut_off = [f"{item['tool']} ({item['call_id']})" for item in external if "uncertain" in item]
+        if known:
+            facts["outside_operations_already_run"] = known
+        if cut_off:
+            facts["outside_operations_that_may_have_happened"] = {
+                "calls": cut_off, "note": "Cut off while running. Find out whether they happened before you repeat them."}
     return f"\n\nSESSION FACTS:\n{json.dumps(facts, indent=1, sort_keys=True)}"
 
 
@@ -585,6 +601,13 @@ def own_limit(spec: Mapping[str, object] | None, requested: int | None) -> int |
         raise _refuse("STEP_LIMIT", f"the earlier run already used {used} model turns; pass a larger --max-turns "
                                     "(0 = no limit) to continue")
     return requested - used
+
+
+def _earlier_outside_calls(spec: Mapping[str, object]) -> list[dict[str, object]]:
+    """Outside operations of the runs before this one. Its own records do not name them, and the user agreed then."""
+    calls = (spec.get("continued_from") or {}).get("outside_calls") or []
+    return [item for item in calls if isinstance(item, dict) and isinstance(item.get("tool"), str)
+            and isinstance(item.get("call_id"), str)] if isinstance(calls, list) else []
 
 
 def derive(run: Path, spec: dict, *, max_turns: int | None = None, replay_external: bool = False) -> Capsule:
@@ -626,7 +649,8 @@ def derive(run: Path, spec: dict, *, max_turns: int | None = None, replay_extern
     if summary.get("applied_incomplete") is True:
         raise _refuse("ALREADY_APPLIED", "this run already wrote a partial result to your repository; "
                                          "start a new run there")
-    external = resume_module._tool_safety(run, spec, replay_external=replay_external)
+    external = resume_module._tool_safety(run, spec, replay_external=replay_external, read_only=True)
+    external = [*_earlier_outside_calls(spec), *external]
     live = _live_tree(root)
     files, unfinished, unreadable, kept = _incoming(run, root, spec), False, 0, set()
     if files is None:
@@ -637,6 +661,7 @@ def derive(run: Path, spec: dict, *, max_turns: int | None = None, replay_extern
         differing = None if live is None else _differing(run, live, files, recorded)
         unfinished = bool(kept) or (bool(differing) if differing is not None else
                                     _newer_in_journal(run, root, files, recorded))
+    unfinished = unfinished or resume_module.unfinished_call(run, spec)
     try:
         codec.destinations(run / "parent", files)
     except codec.CapsuleError as error:
@@ -659,10 +684,10 @@ def derive(run: Path, spec: dict, *, max_turns: int | None = None, replay_extern
     failed = generated_checks.failures(run, spec.get("environment") or {},
                                        (spec.get("continued_from") or {}).get("failed_checks"))
     context = _session_context(files, run / "parent", used, replies, external, unfinished or unreadable > 0,
-                               _chat_facts(spec), sorted(kept), failed)
+                               _chat_facts(spec), sorted(kept), failed, _had_shell(spec))
     capsule = Capsule(source=run, spec=spec, files=files, turns_used=used, max_turns=limit, session_context=context,
                       unfinished=unfinished, unreadable=unreadable, live_tree=live, timing=timing,
-                      kept_deletions=tuple(sorted(kept)), failed_checks=failed)
+                      kept_deletions=tuple(sorted(kept)), failed_checks=failed, outside_calls=external)
     if (size := len(capsule.encoded())) > codec.MAX_CAPSULE_BYTES:
         raise _refuse("TOO_LARGE", f"the changed files need {size >> 20} MB, more than the "
                                    f"{codec.MAX_CAPSULE_BYTES >> 20} MB a continued run can take")

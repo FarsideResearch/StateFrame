@@ -495,7 +495,8 @@ def _assert_only_wire_ids_moved(baseline_requests, current_requests, current_run
 
 CURRENT = Path(__file__).resolve().parents[1]
 RUNNER_SPEC_FIELDS = {"check_cmd", "check_source", "protect_tests",
-                      "protected_test_globs", "runner_kind", "original_test_hashes"}
+                      "protected_test_globs", "runner_kind", "original_test_hashes",
+                      "shell_settings"}
 pytestmark = pytest.mark.host_sandbox
 
 

@@ -1025,7 +1025,8 @@ def test_library_run_and_resume_use_original_carriers_after_config_change(monkey
     _write(local, "invalid at this point [\n")
     monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", "50000")
 
-    def resume(checked_run_dir, *, _recorded_spec):
+    def resume(checked_run_dir, *, _recorded_spec, _sizes_today):
+        assert isinstance(_sizes_today, dict)
         assert checked_run_dir == run_dir
         assert os.environ["STATEFRAME_CONTEXT_TOKENS"] == "73728"
         assert _recorded_spec["configuration"] == record
@@ -1073,7 +1074,8 @@ def test_configured_run_uses_one_switch_profile_snapshot(monkeypatch, locations,
     else:
         write_profile(0.75)
 
-    def resume(_run_dir, *, _recorded_spec):
+    def resume(_run_dir, *, _recorded_spec, _sizes_today):
+        assert isinstance(_sizes_today, dict)
         active = runner.RunOptions(project, "check", endpoint, profile="repo/operator.json")
         active._configuration = _recorded_spec["configuration"]
         verify(active)
@@ -1476,7 +1478,8 @@ def test_configured_route_cli_winner_survives_resume(monkeypatch, locations, leg
                      "--profile", "r2hc3", "--endpoint", "http://localhost/v1", "--model", "test",
                      "--route", "read.temperature=0.6", "--json"]) == 0
 
-    def resume(path, *, _recorded_spec):
+    def resume(path, *, _recorded_spec, _sizes_today):
+        assert isinstance(_sizes_today, dict)
         options = runner.RunOptions(project, "check", runner.Endpoint("http://localhost/v1", "test"))
         options._configuration = _recorded_spec["configuration"]
         options._recorded_routes = _recorded_spec["routes"]

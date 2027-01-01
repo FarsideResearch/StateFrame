@@ -25651,7 +25651,7 @@ class StateFrameRuntime:
                 from kernel_refusal_compact import append_evidence_pin
                 try:
                     prepared, evidence_pin = append_evidence_pin(
-                        self, prepared, tools, frame=frame, request_id=capture.request_id)
+                        self, prepared, tools, frame=frame, request_id=capture.request_id, conversation=uncapped)
                 except Exception as error:  # noqa: BLE001 - pin failure holds the request
                     from kernel_harden8 import record_failure
                     record_failure(

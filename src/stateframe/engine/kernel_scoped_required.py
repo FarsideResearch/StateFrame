@@ -606,13 +606,22 @@ def _record_left_out(capture, paths: Iterable[str]) -> None:
         pass
 
 
-def costs_held_text(snapshot, loss) -> bool:
-    """Whether files kept from an earlier selection take the room of a loaded skill or a new task page.
+def costs_held_text(snapshot, loss, *, wider_room: bool = False) -> bool:
+    """Whether files take the room of the newest reply's results, a loaded skill or a new task page.
 
-    A project whose files all fit is sent whole first, so this only asks for a new selection when
-    some files are already left out.
+    For skills and task pages a project whose files all fit is sent whole first, so they only ask for
+    a new selection when some files are already left out. The results of a reply are shown once. With a
+    wider room for them no file has to give way to the block of earlier commands.
     """
-    return bool(snapshot.source_index) and loss.held_bytes > 0
+    return loss.results_missing or loss.commands_missing and not wider_room or bool(snapshot.source_index) and loss.held_bytes > 0
+
+
+def reply_results_bytes(snapshot) -> int:
+    """Size of the receipts that hold results of the newest reply, before anything is cut."""
+    from kernel_working_set_omission import receipt_notices
+
+    messages = json.loads(snapshot.fixed_body).get("messages", ())
+    return sum(len(messages[index]["content"].encode()) for index in receipt_notices(messages))
 
 
 def newest_reply_bytes(snapshot) -> int:
@@ -625,12 +634,13 @@ def newest_reply_bytes(snapshot) -> int:
 
 
 def _memo_for(runtime, snapshot):
-    """The earlier selection, without what only larger replies than the present ones forced."""
+    """The earlier selection, without what only larger replies or results than the present ones forced."""
     memo = getattr(runtime, MEMO_ATTR, None)
-    if not isinstance(memo, dict) or not memo.get("replies"):
+    if not isinstance(memo, dict) or not (memo.get("replies") or memo.get("results")):
         return memo
     replies = newest_reply_bytes(snapshot)
-    while isinstance(memo, dict) and memo.get("replies", 0) > replies:
+    results = reply_results_bytes(snapshot)
+    while isinstance(memo, dict) and (memo.get("replies", 0) > replies or memo.get("results", 0) > results):
         memo = memo.get("before") or None
     try:
         setattr(runtime, MEMO_ATTR, memo)
@@ -691,7 +701,7 @@ def apply_memo(runtime, snapshot, capture=None, plan: object = None):
 def narrow(runtime, capture, snapshot, omission_snapshot, omission_trial, *, is_blocked,
            task_text: str | None, ranker: Ranker | None = None, ordinary_trial=None,
            exception_byte_cap: int | None = None, price_key: object = None, loss_of=None,
-           ordinary_bytes: int | None = None):
+           ordinary_bytes: int | None = None, for_results: bool = False):
     """Rebuild the required set after a whole-scope block.
 
     Ordering contract with the frame-ceiling floor exception: the caller only narrows when the
@@ -713,7 +723,8 @@ def narrow(runtime, capture, snapshot, omission_snapshot, omission_trial, *, is_
     None of them may cut the user's task, a new page of it, a loaded skill or the newest tool replies more
     than a request without any scoped file has to, except as the module's rules allow for the newest
     replies. ``loss_of(snapshot, dropped)`` measures that. ``ordinary_bytes`` is the size of an
-    ordinary request; the snapshot's own cap when not given.
+    ordinary request; the snapshot's own cap when not given. ``for_results`` says that the files took the
+    room of the newest reply's results, so a later request without those results tries every file again.
 
     Returns ``(snapshot, omission_result)`` for the richest fitting set, or ``None`` when the
     scope is not narrowed (no scoped files, or not even a request without them fits), in which
@@ -893,11 +904,13 @@ def narrow(runtime, capture, snapshot, omission_snapshot, omission_trial, *, is_
     _record_left_out(capture, {*drop, *skipped})
     try:
         replies = newest_reply_bytes(omission_snapshot)
+        results = reply_results_bytes(omission_snapshot) if for_results else 0
+        larger = replies > memo.get("replies", 0) or results > memo.get("results", 0)
         setattr(runtime, MEMO_ATTR, {
             "navigable": navigable, "checks": left_checks,
             "sizes": {**earlier, **{p: sizes[p] for p in selection.navigable if p in sizes}},
-            "replies": replies,
-            "before": memo if replies > memo.get("replies", 0) else memo.get("before")})
+            "replies": replies, **({"results": results} if results else {}),
+            "before": memo if larger else memo.get("before")})
     except (AttributeError, TypeError):
         pass
     emit_selected(runtime, capture, selection)

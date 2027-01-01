@@ -6,7 +6,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from . import profiles, run_capsule, runner
+from . import kept_settings, profiles, run_capsule, runner
 from .endpoint import Endpoint
 from .engine.kernel_tool_settings import ToolSettings
 
@@ -58,6 +58,7 @@ def _options(capsule: run_capsule.Capsule, endpoint: Endpoint, timeout_s: float 
         protected_test_globs=list(spec.get("protected_test_globs") or ()),
         # "off" is also the default; passing it would claim that the user chose it.
         protect_tests=None if protect == "off" and not row.get("test_wrong_wire") else protect,
+        target=row.get("named_target_path"), allow_source_tree=spec.get("allow_source_tree") is True,
         checks=list(row.get("declared_check_files" if spec.get("runner_kind") == "generic" else "public_check_paths")
                     or ()),
         edit_paths=sorted(row.get("files") or ()) if row.get("scoped_edits") is True else [],
@@ -74,13 +75,20 @@ def _options(capsule: run_capsule.Capsule, endpoint: Endpoint, timeout_s: float 
     options._checks_discovered = "visible_acceptance_cases" not in row
     options._configuration = _configuration(spec)
     options._configuration_checked = True
+    options._reasoning_budget_flags, _ = kept_settings.kept_budgets(spec)
+    options.reasoning_budget_tokens = options._reasoning_budget_flags.pop("--reasoning-budget-tokens", None)
+    slot = spec.get("prompt_cache_slot") or {}
+    if slot.get("selection") == "explicit" and not kept_settings.moved(spec, endpoint):
+        options.slot = slot.get("slot")
+    if (spec.get("environment_sources") or {}).get("STATEFRAME_LOG_LEVEL") == "cli:--log-level":
+        options.log_level = environment.get("STATEFRAME_LOG_LEVEL")
     options._session_context = capsule.session_context
     options._capsule = capsule
     return options
 
 
 def start(capsule: run_capsule.Capsule, *, endpoint: Endpoint | None, model: str | None,
-          timeout_s: float | None, printer, **passed: object) -> dict[str, object]:
+          timeout_s: float | None, printer, sizes_today: Mapping[str, str] | None = None, **passed: object) -> dict[str, object]:
     """Run the continuation and return its summary; the stopped run stays exactly as it was."""
     if timeout_s is None:
         given = capsule.timing.get("time_allowance_seconds", runner.resume_module.configured_run_timeout(capsule.spec))
@@ -115,4 +123,16 @@ def start(capsule: run_capsule.Capsule, *, endpoint: Endpoint | None, model: str
         printer("the run stopped in the middle of a step; that step is not included. "
                 f"Its files are kept in {capsule.live_tree}" if capsule.live_tree else
                 "the run may have made changes after its last saved step; they are not included")
-    return runner.run(options, printer=printer)
+    from .config.resolver import carrier_scope
+
+    settings = kept_settings.kept_settings(capsule.spec, options.endpoint, options._configuration, sizes_today)
+    settings.refused += kept_settings.kept_budgets(capsule.spec)[1]
+    if settings.sizes_of_today and options._configuration is not None:
+        # The recorded settings file names the old size too, and it would win over the shell.
+        recorded = options._configuration.get("environment") or {}
+        options._configuration = {**options._configuration, "environment": {
+            name: value for name, value in recorded.items() if name not in kept_settings.SIZE_NAMES}}
+    for line in settings.lines():
+        printer(line)
+    with carrier_scope(settings.values):
+        return runner.run(options, printer=printer)

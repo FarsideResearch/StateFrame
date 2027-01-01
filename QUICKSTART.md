@@ -82,7 +82,7 @@ Check `apply-receipt.json` for the paths and [review the limits](KNOWN_LIMITATIO
 
 If a search misses a setting and reports `non_text_files=1`, one file was skipped. Check the relevant configuration file with an authorized reader before adding another copy of the setting.
 
-A command can change files before it fails. If its output was shortened, compare the reported changes with `final.diff` before retrying the command.
+A command can change files before it fails. If its output was shortened, compare the reported changes with `final.diff` before retrying the command. When the model sends several commands in one reply, the output of the earlier ones is shortened more. The request says how much is missing.
 
 The run records the results
 of any witness checks it generated during verification. A witness failure

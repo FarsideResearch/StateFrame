@@ -27,12 +27,13 @@ import re
 import shutil
 import stat
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import outcomes, profiles, replay_tape, workcopy
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
-from .engine.kernel_tool_tape import ToolTape, ToolTapeError
+from .engine.kernel_tool_tape import TapeRecord, ToolTape, ToolTapeError
 from .storage_gc import _write_json_atomic
 
 ENGINE_LOCK = ".engine.lock"
@@ -558,9 +559,33 @@ def _inspect_parallel_pending(run: Path, pending: tuple[object, ...]) -> dict[st
     return descriptor.to_json()
 
 
+def _cut_off(tape: ToolTape) -> list[TapeRecord]:
+    """The calls that were running at the stop, apart from those whose own records say what they did."""
+    return [item for item in tape.pending() if item.tool not in ("parallel", "mutate")]
+
+
+def _can_act_outside(item: TapeRecord, spec: Mapping[str, object]) -> bool:
+    """Whether a call that was cut off can have changed something outside the run."""
+    settings = spec.get("tool_settings")
+    settings = settings if isinstance(settings, Mapping) else {}
+    # A background command is recorded as an observation, whatever its network can reach.
+    background = item.tool == "shell" and isinstance(item.args, dict) and item.args.get("background")
+    return bool(item.replay_class == "external" or background and settings.get("shell_network") == "full")
+
+
+def unfinished_call(run: Path, spec: dict) -> bool:
+    """Whether a tool call was still running at the stop. The caller has checked the tape."""
+    return bool(_cut_off(ToolTape(_attempt_file(run, _interrupted_archive(run, spec), "tool-tape.jsonl").parent)))
+
+
 def _tool_safety(run: Path, spec: dict, *, replay_external: bool,
-                 parallel_pending: bool = False) -> list[dict[str, str]]:
-    """Check the live tape and prior external effects before any attempt is archived."""
+                 parallel_pending: bool = False, read_only: bool = False) -> list[dict[str, str]]:
+    """Check the live tape and prior external effects before any attempt is archived.
+
+    With ``read_only`` the run is only read and a new one continues from its saved files. A call that was cut off
+    does not matter then: nothing is taken over from it and it is not repeated. If it can act outside the run, the
+    user has to agree with ``replay_external`` first.
+    """
     interrupted = _interrupted_archive(run, spec)
     tool_root = _attempt_file(run, interrupted, "tool-tape.jsonl").parent
     try:
@@ -570,7 +595,8 @@ def _tool_safety(run: Path, spec: dict, *, replay_external: bool,
     if "mutations" in spec:
         _reconcile_mutations(run, replay_external=replay_external)
         tape = ToolTape(tool_root)
-    pending = tape.pending()
+    cut_off = {item.call_id: item for item in _cut_off(tape)} if read_only else {}
+    pending = [item for item in tape.pending() if item.call_id not in cut_off]
     # A validated pending subframe call (parallel_pending) has its own recovery protocol.
     if pending and not parallel_pending:
         calls = ", ".join(item.call_id for item in pending)
@@ -594,8 +620,9 @@ def _tool_safety(run: Path, spec: dict, *, replay_external: bool,
             old = ToolTape(folder)
         except (OSError, ValueError, ToolTapeError) as error:
             raise ResumeRefused(f"archived tool tape is damaged in {folder.name}: {error}") from error
-        if old.pending():
-            calls = ", ".join(item.call_id for item in old.pending())
+        cut_off.update({item.call_id: item for item in _cut_off(old)} if read_only else {})
+        if unknown := [item.call_id for item in old.pending() if item.call_id not in cut_off]:
+            calls = ", ".join(unknown)
             raise ResumeRefused(f"operation {calls} may or may not have happened; reconcile and start a new run")
         archived.extend({"call_id": item.call_id, "tool": item.tool}
                         for item in old.records() if item.replay_class == "external")
@@ -603,6 +630,16 @@ def _tool_safety(run: Path, spec: dict, *, replay_external: bool,
         raise ResumeRefused("archived external operation metadata differs from the saved tool tapes")
     external = [*archived, *({"call_id": item.call_id, "tool": item.tool}
                              for item in tape.records() if item.replay_class == "external")]
+    if cut_off:
+        external = [*(item for item in external if item["call_id"] not in cut_off),
+                    *({"call_id": item.call_id, "tool": item.tool, "uncertain": True}
+                      for item in cut_off.values() if _can_act_outside(item, spec))]
+        if not replay_external and any("uncertain" in item for item in external):
+            names = ", ".join(f"{item['tool']} ({item['call_id']})" for item in external if "uncertain" in item)
+            raise ResumeRefused(f"the run was stopped during {names}, which can act outside the run, so it may or may "
+                                f"not have happened. Look the call up in {tool_root / 'tool-tape.jsonl'} and check "
+                                "that first. Then pass --replay-external to continue from the saved files of the run; "
+                                "the call is not repeated")
     if external and not replay_external:
         names = ", ".join(f"{item['call_id']} ({item['tool']})" for item in external)
         raise ResumeRefused(f"external operation {names} requires --replay-external")

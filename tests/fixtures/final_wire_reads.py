@@ -1,5 +1,7 @@
 """Audit a finished run: every page the model just read must be on the next request's final wire.
 
+A page that does not fit may be cut, but only openly: see ``_openly_cut``.
+
 The source of truth is the run journal. ``observation_committed`` records the read page the
 model was shown, and ``request_submitted`` records the exact payload sent to the provider
 (hash-checked here). A read whose bytes are absent from the next submitted payload is a
@@ -21,6 +23,16 @@ from _journal import measurement_events, measurement_journal_paths
 
 _READ_PAGE = re.compile(r"^\[read page\] path=(\S+) revision=(sha256:[0-9a-f]+) lines=(\d+)-(\d+)/(\d+)[^\n]*\n")
 _NOTICE = re.compile(r"^(\d+ more(?: lines)?;|\[read\] )")
+_START_COLUMN = re.compile(r" effective=lines:\d+-\d+@(\d+):\d+(?: |$)", re.MULTILINE)
+_CUT_PAGE = re.compile(
+    r"\[Source read degraded for request size\]\n"
+    r"Continue (?:with: |the exact page with )read\((?P<arguments>[^\n]*)\)\.\n"
+    r"Captured source prefix:\n(?P<shown>.+)", re.DOTALL)
+# Nothing of the page is shown, only how to read it again.
+_LEFT_OUT_PAGE = re.compile(
+    r"\[Source read degraded for request size\]\n"
+    r"Continue with: read\((?P<arguments>[^\n]*)\)\.")
+_ARGUMENT = re.compile(r'(?:^|, )(\w+)=("(?:[^"\\]|\\.)*"|\d+)')
 # Pages shorter than this carry too little to prove anything about the wire.
 _MIN_PROOF_CHARS = 80
 
@@ -116,6 +128,44 @@ def _missing_chars(page: str, wire: str) -> int:
     return missing
 
 
+def _openly_cut(text: str, header: re.Match[str], payload: str) -> bool:
+    """Whether the request says that it cut this page and how to read the rest.
+
+    One message must hold the notice, then the exact start of the page, and its read call must
+    name the same file and revision with a cursor at the first character that is not shown.
+    A notice that shows nothing of the page needs a cursor at the page's first character.
+    """
+    path, revision, first, last = header[1], header[2], int(header[3]), int(header[4])
+    source = text[header.end():].splitlines(keepends=True)
+    while source and _NOTICE.match(source[0]):
+        del source[0]
+    page = "".join(source)
+    column = _START_COLUMN.search(header[0])
+    if column is None:
+        return False
+    for message in json.loads(payload).get("messages") or []:
+        content = message.get("content")
+        if message.get("role") not in ("tool", "user") or not isinstance(content, str):
+            continue
+        cut = _CUT_PAGE.fullmatch(content) or _LEFT_OUT_PAGE.fullmatch(content)
+        if cut is None:
+            continue
+        shown = cut.groupdict().get("shown", "")
+        if len(shown) >= len(page) or not page.startswith(shown):
+            continue
+        rows = shown.split("\n")
+        line = first + len(rows) - 1
+        next_column = len(rows[-1]) + (int(column[1]) if line == first else 0)
+        arguments = {name: json.loads(value) for name, value in _ARGUMENT.findall(cut["arguments"])}
+        cursor = str(arguments.get("cursor", "")).split(":")
+        if (arguments.get("path") == path
+                and cursor[:4] == ["read1", revision.removeprefix("sha256:"), str(line), str(next_column)]
+                # A fifth part ends the readable range. It must not hide the end of this page.
+                and (len(cursor) == 4 or (len(cursor) == 5 and cursor[4].isdigit() and int(cursor[4]) >= last))):
+            return True
+    return False
+
+
 def missing_reads(run_dir: Path) -> tuple[list[MissingRead], int]:
     """Return (violations, reads checked) for a finished run directory."""
     journal = _Journal(run_dir)
@@ -155,6 +205,6 @@ def missing_reads(run_dir: Path) -> tuple[list[MissingRead], int]:
             continue
         checked += 1
         missing = _missing_chars(page, _wire_text(following[2]))
-        if missing:
+        if missing and not _openly_cut(text, header, following[2]):
             violations.append(MissingRead(header[1], lines, sequence, following[1], missing))
     return violations, checked

@@ -1480,8 +1480,9 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             if exception is not None:
                 # Dropping host text may be enough: stay inside the ordinary ceiling if it is.
                 ordinary = omission_trial(candidate, exception=None, keep_task=True)
+                # The results of the newest reply may use the wider room instead of being left out.
                 if (not isinstance(ordinary[0], Blocked)
-                        and not request_loss(candidate, ordinary[1]).harmful):
+                        and not (lost := request_loss(candidate, ordinary[1])).harmful and not lost.results_missing):
                     return ordinary
             whole = omission_trial(candidate, exception=exception,
                                    exchange_in_exception=exception is not None, keep_task=True)
@@ -1513,8 +1514,9 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 (result, dropped, suffix), harmful = careful, False
         refused = (isinstance(result, Blocked)
                    and result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP)
-        held = isinstance(result, PreparedCandidate) and scoped_required.costs_held_text(
-            omission_snapshot, request_loss(omission_snapshot, dropped))
+        loss = request_loss(omission_snapshot, dropped) if isinstance(result, PreparedCandidate) else None
+        held = loss is not None and scoped_required.costs_held_text(
+            omission_snapshot, loss, wider_room=floor_exception is not None)
         if ((refused or harmful or held) and scoped_required.enabled() and has_mandatory_source(snapshot)):
             narrowed = scoped_required.narrow(
                 runtime, capture, snapshot, omission_snapshot,
@@ -1528,7 +1530,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 ordinary_trial=(lambda candidate: careful_trial(candidate, exception=None))
                 if floor_exception is not None else None,
                 exception_byte_cap=floor_exception[1] if floor_exception is not None else None,
-                ordinary_bytes=offline_bytes,
+                ordinary_bytes=offline_bytes, for_results=held and (loss.results_missing or loss.commands_missing),
                 price_key=(offline_bytes, exact_bytes, floor_exception, frame_index, provider_ratio,
                            reduced_prompt_limit, limits is not None,
                            getattr(capture, "wire_truth_done_disposition", None),
